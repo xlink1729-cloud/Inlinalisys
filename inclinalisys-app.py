@@ -125,10 +125,21 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
         if m:
             temps[int(m.group(1))] = c
 
+    # Hora del logger al descargar (encabezado "Current Time" / "Logger Time"): límite superior
+    limite = pd.Timestamp.now() + pd.Timedelta(days=1)
+    for l in lineas[:idx]:
+        tk = _tokens(l, ",")
+        for i, tok in enumerate(tk[:-2]):
+            if tok in ("Current Time", "Logger Time"):
+                tl = pd.to_datetime(f"{tk[i + 1]} {tk[i + 2]}", errors="coerce")
+                if pd.notna(tl):
+                    limite = min(limite, tl + pd.Timedelta(days=1))
+
     t = _parse_fechas(df[col_t], dayfirst)
     validas = t.notna()
-    df = df.loc[validas].copy()
-    df["_t"] = t[validas]
+    reloj_malo = validas & (t > limite)   # saltos del reloj del logger (p. ej. fechas en 2040)
+    df = df.loc[validas & ~reloj_malo].copy()
+    df["_t"] = t[validas & ~reloj_malo]
     df = df.sort_values("_t").drop_duplicates("_t", keep="last")
 
     nodos = sorted(ejes_a)
@@ -143,14 +154,23 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
         return np.column_stack(cols)
 
     uniaxial = len(ejes_b) == 0
+    A = matriz(ejes_a)
+    temp = matriz(temps) if temps else None
+    if temp is not None:
+        # Cuando el sensor falla, el DT2485 registra 0.00 °C: no es una temperatura real
+        falla = np.zeros_like(A, dtype=bool)
+        for cod in CODIGOS_FALLA:
+            falla |= np.isclose(np.abs(A), cod, atol=5e-7)
+        temp[falla | (temp == 0)] = np.nan
     return {
         "tiempos": pd.DatetimeIndex(df["_t"]),
-        "A": matriz(ejes_a),
+        "A": A,
         "B": np.zeros((len(df), len(nodos))) if uniaxial else matriz(ejes_b),
-        "temp": matriz(temps) if temps else None,
+        "temp": temp,
         "nodos": nodos,
         "uniaxial": uniaxial,
         "filas_sin_fecha": int((~validas).sum()),
+        "filas_reloj_malo": int(reloj_malo.sum()),
     }
 
 
@@ -329,11 +349,14 @@ def armar_sonda(lecturas, unidad, L):
 # =========================================================
 # MOTOR DE CÁLCULO (COMÚN PARA IPI Y SONDA)
 # =========================================================
-def acumulado(dsin, L):
+def acumulado(dsin, L, propagar_nan=False):
     """dsin: (..., S) de arriba hacia abajo; L: (S,) en m.
     Devuelve (..., S+1) en mm: desplazamiento en la parte superior de cada tramo
-    y, al final, el fondo (base fija = 0)."""
-    inc = np.nan_to_num(dsin) * L * 1000.0
+    y, al final, el fondo (base fija = 0).
+    propagar_nan=False: un tramo sin dato cuenta como 0 (se avisa al usuario).
+    propagar_nan=True: los puntos por encima de un tramo sin dato quedan sin valor
+    (para series de tiempo y velocidad, así no aparecen saltos falsos)."""
+    inc = (dsin if propagar_nan else np.nan_to_num(dsin)) * L * 1000.0
     cum = np.flip(np.cumsum(np.flip(inc, axis=-1), axis=-1), axis=-1)
     return np.concatenate([cum, np.zeros(cum.shape[:-1] + (1,))], axis=-1)
 
@@ -383,7 +406,7 @@ def procesar(cj, idx_base, idx_act, z_bias=None):
         "dA": dA, "dB": dB,
         "incA": np.nan_to_num(dA) * L * 1000, "incB": np.nan_to_num(dB) * L * 1000,
         "cumA": acumulado(dA, L), "cumB": acumulado(dB, L),
-        "cumA_all": acumulado(dA_all, L), "cumB_all": acumulado(dB_all, L),
+        "cumA_all": acumulado(dA_all, L, True), "cumB_all": acumulado(dB_all, L, True),
         "absA": acumulado(actA, L), "absB": acumulado(actB, L),
         "actA": actA, "actB": actB,
         "faltantes": np.isnan(dA) | np.isnan(dB),
@@ -397,11 +420,18 @@ def velocidad(tiempos, serie, t_fin, ventana_dias):
     """Pendiente por mínimos cuadrados (mm/mes) de las lecturas dentro de la ventana."""
     t = np.asarray((tiempos - t_fin) / pd.Timedelta(days=1), dtype=float)
     sel = (t <= 1e-9) & (t >= -ventana_dias)
-    if np.unique(np.round(t[sel], 6)).size < 2:
-        return None, int(sel.sum())
     x, y = t[sel], serie[sel]
-    xm = x - x.mean()
-    pend = (xm[:, None] * (y - y.mean(axis=0))).sum(axis=0) / (xm ** 2).sum()
+    ok = np.isfinite(y)                      # cada profundidad usa solo sus lecturas válidas
+    n = ok.sum(axis=0)
+    if n.max(initial=0) < 2:
+        return None, int(sel.sum())
+    w = ok.astype(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        xm = (w * x[:, None]).sum(0) / n
+        ym = np.where(ok, y, 0).sum(0) / n
+        dx = np.where(ok, x[:, None] - xm, 0)
+        pend = (dx * np.where(ok, y - ym, 0)).sum(0) / (dx ** 2).sum(0)
+    pend[n < 2] = np.nan
     return pend * DIAS_POR_MES, int(sel.sum())
 
 
@@ -419,7 +449,12 @@ def direccion(n, e):
 # GRÁFICAS
 # =========================================================
 def _rango_sim(*arrs):
-    vals = [np.nanmax(np.abs(a)) for a in arrs if a is not None and np.size(a)]
+    vals = []
+    for a in arrs:
+        a = np.abs(np.asarray(a, float)) if a is not None else np.array([])
+        a = a[np.isfinite(a)]
+        if a.size:
+            vals.append(a.max())
     m = max(vals + [0.0])
     m = m * 1.15 if m > 0 else 1.0
     return [-m, m]
@@ -506,8 +541,12 @@ def barra_lateral():
         cfg["umbral"] = sb.number_input("Rango válido |sin θ| ≤", value=0.3, min_value=0.01,
                                         max_value=1.0, step=0.05,
                                         help="Lecturas fuera de este rango se descartan.")
+        cfg["agrupar"] = sb.selectbox(
+            "Agrupar lecturas", ["Promedio diario", "Promedio horario", "Original (sin agrupar)"],
+            help="El promedio diario reduce el ruido y el efecto térmico del día/noche. "
+                 "Se calcula después de la limpieza.")
         cfg["picos"] = sb.checkbox(
-            "Filtrar picos aislados", value=False,
+            "Filtrar picos aislados", value=True,
             help="Mediana móvil en el tiempo por sensor. Revisa la pestaña de calidad: "
                  "un filtro agresivo podría ocultar un movimiento real.")
     else:
@@ -578,15 +617,49 @@ def cargar_ipi(cfg):
         B, malasB, picosB = limpiar(d["B"], cfg["umbral"], cfg["picos"])
 
     N = len(d["nodos"])
+    tiempos, temp = d["tiempos"], d["temp"]
     st.info(
         f"**DT2485:** {N} nodos {'(uniaxial, solo eje A)' if d['uniaxial'] else '(biaxial)'} · "
-        f"{len(d['tiempos'])} lecturas del {_fmt(d['tiempos'][0])} al {_fmt(d['tiempos'][-1])}"
-        + (f" · {d['filas_sin_fecha']} filas sin fecha válida descartadas" if d["filas_sin_fecha"] else "")
+        f"{len(tiempos)} lecturas del {_fmt(tiempos[0])} al {_fmt(tiempos[-1])}"
     )
+    if d["filas_reloj_malo"]:
+        st.warning(f"🕒 Se descartaron **{d['filas_reloj_malo']} lecturas con fecha posterior a la "
+                   "descarga** (salto del reloj del datalogger). Conviene revisar la hora del DT2485.")
     total = int(malasA.sum() + malasB.sum() + picosA.sum() + picosB.sum())
     if total:
         st.warning(f"🧹 Se descartaron **{total} lecturas** (rango, código de falla o picos). "
                    "Detalle por nodo en la pestaña *Calidad de datos*.")
+
+    # Porcentaje de falla en los últimos 30 días (detecta sensores que se están perdiendo)
+    falla = np.zeros_like(d["A"], dtype=bool)
+    for cod in CODIGOS_FALLA:
+        falla |= np.isclose(np.abs(d["A"]), cod, atol=5e-7)
+    recientes = tiempos >= tiempos[-1] - pd.Timedelta(days=30)
+    pct30 = falla[recientes].mean(axis=0) * 100
+    malos = [f"Nodo {d['nodos'][i]} ({pct30[i]:.0f}%)" for i in range(N) if pct30[i] >= 20]
+    if malos:
+        st.error("📡 Nodos con muchas lecturas fallidas en los últimos 30 días: " + ", ".join(malos)
+                 + ". Revisar cable, conexiones y alimentación de la cadena.")
+
+    # Agrupación en el tiempo (después de limpiar)
+    if cfg["agrupar"] != "Original (sin agrupar)":
+        regla = "D" if cfg["agrupar"] == "Promedio diario" else "h"
+        total = pd.Series(1, index=tiempos).resample(regla).sum()
+
+        def agr(m):
+            # Un periodo con menos del 50 % de lecturas válidas queda sin valor: con pocas lecturas
+            # el promedio queda sesgado por la hora del día (efecto térmico)
+            df_m = pd.DataFrame(m, index=tiempos)
+            prom = df_m.resample(regla).mean()
+            frac = df_m.notna().resample(regla).sum().div(total.replace(0, np.nan), axis=0)
+            return prom.where(frac >= 0.5)
+        dfA = agr(A)
+        filas = dfA.notna().any(axis=1).to_numpy()
+        A = dfA.to_numpy()[filas]
+        B = agr(B).to_numpy()[filas]
+        if temp is not None:
+            temp = agr(temp).to_numpy()[filas]
+        tiempos = pd.DatetimeIndex(dfA.index[filas])
 
     # --- Geometría ---
     orden = list(range(N)) if cfg["nodo1"].startswith("Superficie") else list(range(N))[::-1]
@@ -611,12 +684,13 @@ def cargar_ipi(cfg):
         "Picos A": picosA[orden],
         "Descartadas B (rango/código)": malasB[orden],
         "Picos B": picosB[orden],
+        "% falla últimos 30 días": np.round(pct30[orden], 1),
     })
     return {
         "fuente": "IPI DT2485",
-        "tiempos": d["tiempos"],
+        "tiempos": tiempos,
         "A": A[:, orden], "B": B[:, orden],
-        "temp": d["temp"][:, orden] if d["temp"] is not None else None,
+        "temp": temp[:, orden] if temp is not None else None,
         "tops": tops, "L": L, "bottoms": tops + L,
         "etiquetas": list(geo["Nodo"]),
         "uniaxial": d["uniaxial"], "qc": qc,
@@ -695,6 +769,8 @@ def selector_lecturas(tiempos, usar_mean, key, titulo=""):
     opciones = list(range(n))
     if titulo:
         st.markdown(f"**{titulo}**")
+    st.caption("Usa como BASE una lectura estable, tomada cuando ya terminó el asentamiento "
+               "de la instalación (no la primera lectura del día de instalación).")
     c1, c2 = st.columns(2)
     if not usar_mean:
         b = c1.selectbox("🟢 Lectura BASE (cero)", opciones, index=0,
@@ -832,12 +908,12 @@ def vista_individual(cj, az, cfg, key, es_sonda):
 
     # ---------- 5. Velocidad ----------
     with tabs[4]:
-        if vA is None:
-            st.info(f"Se necesitan al menos 2 lecturas en los {cfg['ventana']} días previos a la "
-                    "lectura actual. Amplía la ventana de velocidad en la barra lateral.")
+        vR = np.hypot(vA, vB) if vA is not None else None
+        if vR is None or not np.isfinite(vR).any():
+            st.info(f"Se necesitan al menos 2 lecturas válidas en los {cfg['ventana']} días previos "
+                    "a la lectura actual. Amplía la ventana de velocidad en la barra lateral.")
         else:
-            vR = np.hypot(vA, vB)
-            kv = int(np.argmax(vR))
+            kv = int(np.nanargmax(vR))
             k1, k2, k3 = st.columns(3)
             k1.metric("Lecturas en la ventana", f"{nv}", f"{cfg['ventana']} días", delta_color="off")
             k2.metric("Velocidad resultante máx.", f"{vR[kv]:.3f} mm/mes",
