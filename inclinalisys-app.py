@@ -1,627 +1,1113 @@
+"""
+IncliAnalysis Suite
+Procesamiento de inclinómetros instalados en presa:
+  - Cadenas IPI MEMS registradas con datalogger RST DT2485 (CSV)
+  - Sonda manual RST Digital Vertical Inclinometer (CSV exportado desde la app del celular)
+
+Ejecutar con:  streamlit run incli_app.py
+"""
+
+import io
+import json
+import re
+import warnings
+
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(
-    page_title="Sistema RST IPI - IncliAnalysis Suite", layout="wide"
-)
-st.title("📊 Procesador Inclinométrico In-Situ (IncliAnalysis Suite)")
+DIAS_POR_MES = 30.4375
+CODIGOS_FALLA = (0.999998,)
+PALETA = ["#1f77b4", "#2ca02c", "#9467bd", "#8c564b", "#e377c2",
+          "#7f7f7f", "#bcbd22", "#17becf", "#ff7f0e"]
+COLOR_ACTUAL = "#d62728"
+
+# Conversión de las unidades de la sonda a sin(θ)
+UNIDADES_SONDA = {
+    "sin θ": 1.0,
+    "sin θ × 25,000 (unidades Digitilt)": 1 / 25000,
+    "sin θ × 20,000": 1 / 20000,
+    "Grados (°)": None,
+}
 
 
-# ---------------------------------------------------------
-# FUNCIÓN DE ADAPTACIÓN Y COMPATIBILIDAD DE ARCHIVOS MULTIFORMATO
-# ---------------------------------------------------------
-def procesar_y_estandarizar_csv(file):
-    """
-    Detecta automáticamente si el archivo proviene de un logger DT2485
-    o de un sistema CR6/ELGL4000 (Inclinómetro IC7570), estandarizando columnas.
-    """
-    df = pd.read_csv(file)
-    cols_originales = df.columns.tolist()
+class FaltaMapeo(Exception):
+    """No se reconocieron automáticamente las columnas de la sonda."""
 
-    # Verificación de formato CR6 / ELGL4000
-    tiene_sin_angle = any("SIN_Angle" in str(c) for c in cols_originales)
+    def __init__(self, columnas):
+        super().__init__("No se reconocieron las columnas")
+        self.columnas = columnas
 
-    if tiene_sin_angle:
-        nuevas_columnas = []
-        nodo_counter = 1
 
-        for col in cols_originales:
-            col_str = str(col).strip()
-            if "TIMESTAMP" in col_str.upper():
-                nuevas_columnas.append("TIMESTAMP")
-            elif "RECORD" in col_str.upper():
-                nuevas_columnas.append("RECORD")
-            elif "SIN_ANGLE" in col_str.upper():
-                nuevas_columnas.append(f"Axis A {nodo_counter}")
-            elif col_str.upper() == "C" or col_str.startswith("C."):
-                nuevas_columnas.append(f"Temp {nodo_counter}")
-                nodo_counter += 1
-            else:
-                nuevas_columnas.append(col)
+# =========================================================
+# UTILIDADES DE LECTURA
+# =========================================================
+def _decodificar(raw: bytes) -> list:
+    for enc in ("utf-8-sig", "latin-1"):
+        try:
+            return raw.decode(enc).splitlines()
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore").splitlines()
 
-        df.columns = nuevas_columnas
 
-        # Relleno de seguridad para Eje B en cadenas uniaxiales (IC7570 / CR6)
-        for i in range(1, nodo_counter):
-            col_b = f"Axis B {i}"
-            if col_b not in df.columns:
-                df[col_b] = 0.0
+def _separador(linea: str) -> str:
+    conteo = {",": linea.count(","), ";": linea.count(";"), "\t": linea.count("\t")}
+    sep = max(conteo, key=conteo.get)
+    return sep if conteo[sep] > 0 else ","
 
-        st.info(
-            f"ℹ️ **Formato Detectado:** Registrador Campbell Scientific CR6 / Interfaz ELGL4000 "
-            f"({nodo_counter - 1} Nodos detectados - Inclinómetro IC7570)."
-        )
-    else:
-        st.info("ℹ️ **Formato Detectado:** Datalogger RST DT2485.")
 
+def _tokens(linea: str, sep: str) -> list:
+    return [t.strip().strip('"').strip() for t in linea.split(sep)]
+
+
+def _es_num(s: str) -> bool:
+    try:
+        float(str(s).replace(",", "."))
+        return True
+    except ValueError:
+        return False
+
+
+def _leer_tabla(lineas, idx, sep) -> pd.DataFrame:
+    df = pd.read_csv(
+        io.StringIO("\n".join(lineas[idx:])),
+        sep=sep,
+        engine="python",
+        skipinitialspace=True,
+        decimal="," if sep == ";" else ".",
+    )
+    df.columns = [str(c).strip().strip('"').strip() for c in df.columns]
     return df
 
 
-# ---------------------------------------------------------
-# 1. PARÁMETROS DEL POZO Y FICHA TÉCNICA (CON COORDENADAS)
-# ---------------------------------------------------------
-st.sidebar.header("📍 Parámetros del Pozo (Ficha Técnica)")
-nombre_pozo = st.sidebar.text_input("Identificador del Pozo", value="PROYECTO")
+def _parse_fechas(serie, dayfirst):
+    try:
+        return pd.to_datetime(serie, errors="coerce", dayfirst=dayfirst, format="mixed")
+    except (TypeError, ValueError):
+        return pd.to_datetime(serie, errors="coerce", dayfirst=dayfirst)
 
-# --- UBICACIÓN GEORREFERENCIADA ---
-st.sidebar.subheader("🌐 Ubicación Georreferenciada")
-coord_este = st.sidebar.number_input(
-    "Coordenada Este (X / UTM)", value=500000.00, format="%.2f"
-)
-coord_norte = st.sidebar.number_input(
-    "Coordenada Norte (Y / UTM)", value=2800000.00, format="%.2f"
-)
-cota_z = st.sidebar.number_input(
-    "Cota / Elevación Z (m.s.n.m.)", value=150.00, format="%.2f"
-)
 
-# --- CONFIGURACIÓN FÍSICA ---
-st.sidebar.subheader("⚙️ Configuración Física")
-profundidad_instalacion = st.sidebar.number_input(
-    "Prof. Instalación Total (m)", value=23.77, format="%.2f"
-)
-no_sensores = st.sidebar.number_input("No. de Sensores / Nodos", value=12)
-azimut_eje_a = st.sidebar.number_input("Azimuth Eje A+ (°)", value=5.32)
+def _nanmean(a, axis=0):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return np.nanmean(a, axis=axis)
 
-intervalo_l = (
-    profundidad_instalacion / no_sensores if no_sensores > 0 else 1.98
-)
-st.sidebar.info(f"📏 Tramo entre nodos: **{intervalo_l:.2f} m**")
 
-# ---------------------------------------------------------
-# FILTROS DE PROFUNDIDAD Y PROMEDIO (MEAN)
-# ---------------------------------------------------------
-st.sidebar.markdown("---")
-st.sidebar.header("🎯 Filtros y Operaciones")
-profundidad_max_evaluar = st.sidebar.slider(
-    "Evaluar hasta profundidad (m):",
-    min_value=float(intervalo_l),
-    max_value=float(profundidad_instalacion),
-    value=float(profundidad_instalacion),
-    step=float(intervalo_l),
-    help="Según la norma ASTM D6230, el cálculo acumulativo debe iniciar en la base fija empotrada.",
-)
+# =========================================================
+# LECTOR 1: DATALOGGER RST DT2485 (CADENAS IPI)
+# =========================================================
+RE_EJE = re.compile(r"(?:axis|eje)\s*[_\-]?\s*([ab])\s*[_\-]?\s*(\d+)", re.I)
+RE_TEMP = re.compile(r"(?:temp\w*|therm\w*)\s*[_\-]?\s*(\d+)", re.I)
 
-usar_promedio_mean = st.sidebar.checkbox(
-    "📊 Activar Promedio (Mean)",
-    value=False,
-    help="Promedia lecturas dentro de un rango de tiempo para reducir ruido térmico/eléctrico.",
-)
 
-uploaded_file = st.sidebar.file_uploader(
-    "Cargar archivo CSV (DT2485 o CR6/ELGL4000)", type=["csv"]
-)
-
-# ---------------------------------------------------------
-# 2. MÉTRICAS PRINCIPALES
-# ---------------------------------------------------------
-col1, col2, col3, col4, col5 = st.columns(5)
-col1.metric("Pozo", nombre_pozo)
-col2.metric("Ubicación UTM (E / N)", f"{coord_este:.1f} / {coord_norte:.1f}")
-col3.metric("Cota Z", f"{cota_z:.2f} msnm")
-col4.metric("Prof. Evaluar", f"{profundidad_max_evaluar:.2f} m")
-col5.metric("Azimuth A+", f"{azimut_eje_a}°")
-
-st.markdown("---")
-
-# ---------------------------------------------------------
-# 3. PROCESAMIENTO Y ANÁLISIS
-# ---------------------------------------------------------
-if uploaded_file is not None:
-    df_raw = procesar_y_estandarizar_csv(uploaded_file)
-
-    cols_sensores = [
-        c
-        for c in df_raw.columns
-        if c.startswith("Axis A") or c.startswith("Axis B")
-    ]
-
-    if cols_sensores and "TIMESTAMP" in df_raw.columns:
-        df_clean = df_raw.copy()
-        num_errores = 0
-        
-        if cols_sensores and "TIMESTAMP" in df_raw.columns:
-            df_clean = df_raw.copy()
-            num_errores = 0
-        
-        for col in cols_sensores:
-            df_clean[col] = pd.to_numeric(df_clean[col], errors="coerce")
-            
-            # Ajustamos la tolerancia a 0.3 sin(θ) para capturar picos ruidosos aislados
-            mask_err = (
-                (df_clean[col].isna())
-                | (df_clean[col].abs() > 0.3)
-                | (df_clean[col].round(4) == 0.9999)
-            )
-            num_errores += mask_err.sum()
-            df_clean.loc[mask_err, col] = np.nan
-
-        # Interpola linealmente los nodos descartados para no dejar saltos vacíos
-        df_clean[cols_sensores] = df_clean[cols_sensores].interpolate(
-            method="linear", limit=2, axis=1
+def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
+    lineas = _decodificar(raw)
+    idx = next((i for i, l in enumerate(lineas[:300]) if RE_EJE.search(l)), None)
+    if idx is None:
+        raise ValueError(
+            "No se encontraron columnas tipo 'Axis A 1', 'Axis B 1'… en el archivo del DT2485."
         )
+    df = _leer_tabla(lineas, idx, _separador(lineas[idx]))
 
-        if num_errores > 0:
-            st.warning(
-                f"🧹 **Filtro de Limpieza:** Se detectaron e interpolaron **{num_errores} lecturas atípicas/ruido**."
-            )
+    col_t = next((c for c in df.columns if re.search(r"time|fecha|date", c, re.I)), None)
+    if col_t is None:
+        raise ValueError("No se encontró la columna de fecha/hora (TIMESTAMP).")
 
-        timestamps = df_clean["TIMESTAMP"].dropna().unique()
+    ejes_a, ejes_b, temps = {}, {}, {}
+    for c in df.columns:
+        m = RE_EJE.search(c)
+        if m:
+            (ejes_a if m.group(1).upper() == "A" else ejes_b)[int(m.group(2))] = c
+            continue
+        m = RE_TEMP.search(c)
+        if m:
+            temps[int(m.group(1))] = c
 
-        col_f1, col_f2 = st.columns(2)
+    t = _parse_fechas(df[col_t], dayfirst)
+    validas = t.notna()
+    df = df.loc[validas].copy()
+    df["_t"] = t[validas]
+    df = df.sort_values("_t").drop_duplicates("_t", keep="last")
 
-        if not usar_promedio_mean:
-            with col_f1:
-                fecha_base = st.selectbox(
-                    "🟢 Selecciona Lectura BASE (Inicial / Zero Reading):",
-                    timestamps,
-                    index=0,
-                )
-            with col_f2:
-                fecha_sel = st.selectbox(
-                    "🔴 Selecciona Lectura ACTUAL a Evaluar:",
-                    timestamps,
-                    index=len(timestamps) - 1,
-                )
+    nodos = sorted(ejes_a)
 
-            fila_base = df_clean[df_clean["TIMESTAMP"] == fecha_base].iloc[0]
-            fila_actual = df_clean[df_clean["TIMESTAMP"] == fecha_sel].iloc[0]
-        else:
-            with col_f1:
-                rango_base = st.multiselect(
-                    "🟢 Fechas para Lectura BASE (Calcula Mean):",
-                    timestamps,
-                    default=[timestamps[0]],
-                )
-            with col_f2:
-                rango_actual = st.multiselect(
-                    "🔴 Fechas para Lectura ACTUAL (Calcula Mean):",
-                    timestamps,
-                    default=[timestamps[-1]],
-                )
+    def matriz(mapa):
+        cols = []
+        for n in nodos:
+            if n in mapa:
+                cols.append(pd.to_numeric(df[mapa[n]], errors="coerce").to_numpy(float))
+            else:
+                cols.append(np.full(len(df), np.nan))
+        return np.column_stack(cols)
 
-            fecha_base = (
-                f"Mean ({len(rango_base)} muestras)"
-                if rango_base
-                else timestamps[0]
-            )
-            fecha_sel = (
-                f"Mean ({len(rango_actual)} muestras)"
-                if rango_actual
-                else timestamps[-1]
-            )
+    uniaxial = len(ejes_b) == 0
+    return {
+        "tiempos": pd.DatetimeIndex(df["_t"]),
+        "A": matriz(ejes_a),
+        "B": np.zeros((len(df), len(nodos))) if uniaxial else matriz(ejes_b),
+        "temp": matriz(temps) if temps else None,
+        "nodos": nodos,
+        "uniaxial": uniaxial,
+        "filas_sin_fecha": int((~validas).sum()),
+    }
 
-            df_base_sub = df_clean[
-                df_clean["TIMESTAMP"].isin(
-                    rango_base if rango_base else [timestamps[0]]
-                )
-            ]
-            df_act_sub = df_clean[
-                df_clean["TIMESTAMP"].isin(
-                    rango_actual if rango_actual else [timestamps[-1]]
-                )
-            ]
 
-            fila_base = df_base_sub[cols_sensores].mean()
-            fila_actual = df_act_sub[cols_sensores].mean()
+def limpiar(mat, umbral, filtrar_picos, k=6.0, piso=0.0005):
+    """Descarta lecturas fuera de rango, códigos de falla y (opcional) picos aislados.
+    Interpola en el TIEMPO (cada sensor por separado), máximo 2 lecturas seguidas."""
+    m = mat.astype(float).copy()
+    malas = ~np.isfinite(m) | (np.abs(m) > umbral)
+    for cod in CODIGOS_FALLA:
+        malas |= np.isclose(np.abs(m), cod, atol=5e-7)
+    m[malas] = np.nan
 
-        # Recolección y cálculo de deltas
-        nodos_lista = []
-        profundidades = []
-        disp_inc_a_list = []
-        disp_inc_b_list = []
-        sin_a_act = []
-        sin_b_act = []
+    picos = np.zeros_like(malas)
+    if filtrar_picos and m.shape[0] >= 5:
+        med = pd.DataFrame(m).rolling(5, center=True, min_periods=3).median().to_numpy()
+        resid = m - med
+        mad = np.nan_to_num(np.nanmedian(np.abs(resid), axis=0))
+        lim = np.maximum(k * 1.4826 * mad, piso)
+        with np.errstate(invalid="ignore"):
+            picos = np.abs(resid) > lim
+        m[picos] = np.nan
 
-        for i in range(1, int(no_sensores) + 1):
-            prof = i * intervalo_l
+    m = pd.DataFrame(m).interpolate(axis=0, limit=2, limit_area="inside").to_numpy()
+    return m, malas.sum(axis=0), picos.sum(axis=0)
 
-            if prof <= profundidad_max_evaluar + 0.01:
-                col_a = f"Axis A {i}"
-                col_b = f"Axis B {i}"
 
-                raw_base_a = fila_base.get(col_a, np.nan)
-                raw_act_a = fila_actual.get(col_a, np.nan)
+# =========================================================
+# LECTOR 2: SONDA MANUAL RST (CSV DE LA APP DEL CELULAR)
+# =========================================================
+def _norm(s) -> str:
+    return re.sub(r"[^a-z0-9+\-]", "", str(s).strip().lower())
 
-                raw_base_b = fila_base.get(col_b, 0.0)
-                raw_act_b = fila_actual.get(col_b, 0.0)
 
-                if pd.notnull(raw_act_a) and pd.notnull(raw_base_a):
-                    v_a = raw_act_a
-                    d_sin_a = raw_act_a - raw_base_a
-                else:
-                    v_a = np.nan
-                    d_sin_a = 0.0
+def _clasificar_col_sonda(nombre):
+    n = _norm(nombre)
+    if not n:
+        return None
+    if "depth" in n or "prof" in n:
+        return "prof"
+    if any(k in n for k in ("check", "sum", "dif", "delta")):
+        return None
+    for eje in "ab":
+        if n.endswith(eje + "180") or n.endswith(eje + "-"):
+            return eje.upper() + "180"
+        if n.endswith(eje + "0") or n.endswith(eje + "+"):
+            return eje.upper() + "0"
+    return None
 
-                if pd.notnull(raw_act_b) and pd.notnull(raw_base_b):
-                    v_b = raw_act_b
-                    d_sin_b = raw_act_b - raw_base_b
-                else:
-                    v_b = 0.0
-                    d_sin_b = 0.0
 
-                nodos_lista.append(f"Nodo {i}")
-                profundidades.append(prof)
-                sin_a_act.append(v_a)
-                sin_b_act.append(v_b)
-                disp_inc_a_list.append(d_sin_a * (intervalo_l * 1000))
-                disp_inc_b_list.append(d_sin_b * (intervalo_l * 1000))
+def _encabezado_sonda(lineas):
+    """Busca la fila de encabezados: debe tener profundidad, A0 y A180."""
+    for i, l in enumerate(lineas[:300]):
+        sep = _separador(l)
+        clases = {_clasificar_col_sonda(t) for t in _tokens(l, sep)}
+        if {"prof", "A0", "A180"} <= clases:
+            return i, sep, True
+    # Respaldo: primera fila de texto seguida de una fila numérica
+    for i in range(min(len(lineas) - 1, 300)):
+        sep = _separador(lineas[i])
+        tk, sig = _tokens(lineas[i], sep), _tokens(lineas[i + 1], sep)
+        if len(tk) >= 3 and len(sig) >= 3:
+            if sum(not _es_num(t) for t in tk) >= 0.6 * len(tk) and \
+               sum(_es_num(t) for t in sig) >= 0.6 * len(sig):
+                return i, sep, False
+    return 0, ",", False
 
-        if len(disp_inc_a_list) > 0:
-            inc_a_rev = disp_inc_a_list[::-1]
-            inc_b_rev = disp_inc_b_list[::-1]
 
-            acum_a_rev = np.cumsum(inc_a_rev) - inc_a_rev[0]
-            acum_b_rev = np.cumsum(inc_b_rev) - inc_b_rev[0]
+def _metadatos(lineas, sep):
+    meta = {}
+    for l in lineas:
+        tk = [t for t in _tokens(l, sep) if t != ""]
+        if len(tk) == 1 and ":" in tk[0]:
+            k, v = tk[0].split(":", 1)
+            tk = [k, v.strip()]
+        if len(tk) >= 2:
+            meta[tk[0].rstrip(":").strip()] = tk[1]
+    return meta
 
-            disp_acum_a = acum_a_rev[::-1]
-            disp_acum_b = acum_b_rev[::-1]
-            vector_resultante = np.sqrt(disp_acum_a**2 + disp_acum_b**2)
 
-            # --- CONSTRUCCIÓN DEL DATAFRAME CON DATOS GEORREFERENCIADOS ---
-            df = pd.DataFrame({
-                "Pozo": nombre_pozo,
-                "Coord_Este_X": coord_este,
-                "Coord_Norte_Y": coord_norte,
-                "Nodo": nodos_lista,
-                "Profundidad (m)": profundidades,
-                "Cota_Nodo_Z (msnm)": [
-                    cota_z - p for p in profundidades
-                ],  # Cota calculada para cada nodo
-                "Sin_A": sin_a_act,
-                "Sin_B": sin_b_act,
-                "Disp_Inc_A (mm)": disp_inc_a_list,
-                "Disp_Acum_A (mm)": disp_acum_a,
-                "Disp_Inc_B (mm)": disp_inc_b_list,
-                "Disp_Acum_B (mm)": disp_acum_b,
-                "Vector_Resultante (mm)": vector_resultante,
-            })
+def _fecha_de_nombre(nombre):
+    m = re.search(r"(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})", nombre)
+    if m:
+        return pd.to_datetime(f"{m.group(1)}-{m.group(2)}-{m.group(3)}", errors="coerce")
+    m = re.search(r"(\d{2})[-_.](\d{2})[-_.](20\d{2})", nombre)
+    if m:
+        return pd.to_datetime(f"{m.group(3)}-{m.group(2)}-{m.group(1)}", errors="coerce")
+    return pd.NaT
 
-            # ---------------------------------------------------------
-            # BARRA DE PESTAÑAS (INCLIANALYSIS SUITE)
-            # ---------------------------------------------------------
-            (
-                tab_cum,
-                tab_inc,
-                tab_abs,
-                tab_mean,
-                tab_time,
-                tab_vel,
-                tab_vector,
-                tab_polar,
-                tab_normas,
-            ) = st.tabs([
-                "📊 Acumulativo",
-                "📉 Incremental",
-                "📐 Absoluto",
-                "📈 Análisis Promedio",
-                "⏱️ Evolución Temporal",
-                "🚀 Tasa de Deformación",
-                "🧭 Vector Resultante",
-                "🎯 Vista en Planta",
-                "📖 Marco Normativo",
-            ])
 
-            # 1. CUMULATIVE DISPLACEMENT
-            with tab_cum:
-                fig_cum = px.line(
-                    df,
-                    x="Disp_Acum_A (mm)",
-                    y="Profundidad (m)",
-                    title=f"Desplazamiento Acumulado - Eje A [{fecha_sel} vs Base: {fecha_base}]",
-                    labels={
-                        "Disp_Acum_A (mm)": "Desplazamiento Acumulado (mm)",
-                        "Profundidad (m)": "Profundidad (m)",
-                    },
-                    markers=True,
-                    text="Nodo",
-                )
-                fig_cum.update_yaxes(
-                    autorange="reversed", range=[profundidad_max_evaluar, 0]
-                )
-                fig_cum.add_vline(
-                    x=0,
-                    line_dash="dash",
-                    line_color="red",
-                    annotation_text="Base (0 mm)",
-                )
-                st.plotly_chart(fig_cum, use_container_width=True)
+def leer_sonda(raw: bytes, nombre: str, dayfirst: bool, mapeo_json: str = "") -> dict:
+    lineas = _decodificar(raw)
+    mapeo = json.loads(mapeo_json) if mapeo_json else None
 
-            # 2. INCREMENTAL MOVEMENT
-            with tab_inc:
-                fig_inc = px.line(
-                    df,
-                    x="Disp_Inc_A (mm)",
-                    y="Profundidad (m)",
-                    title=f"Movimiento Incremental (Por Tramo) - Eje A [{fecha_sel}]",
-                    labels={
-                        "Disp_Inc_A (mm)": "Desplazamiento Incremental (mm)",
-                        "Profundidad (m)": "Profundidad (m)",
-                    },
-                    markers=True,
-                    text="Nodo",
-                )
-                fig_inc.update_yaxes(
-                    autorange="reversed", range=[profundidad_max_evaluar, 0]
-                )
-                fig_inc.add_vline(x=0, line_dash="dash", line_color="gray")
-                st.plotly_chart(fig_inc, use_container_width=True)
+    idx, sep, auto = _encabezado_sonda(lineas)
+    df = _leer_tabla(lineas, idx, sep)
 
-            # 3. ABSOLUTE POSITION
-            with tab_abs:
-                fig_abs = px.line(
-                    df,
-                    x="Sin_A",
-                    y="Profundidad (m)",
-                    title=f"Posición Absoluta (Geometría Física de la Tubería) [sin(θ)] [{fecha_sel}]",
-                    labels={
-                        "Sin_A": "Seno del Ángulo sin(θ)",
-                        "Profundidad (m)": "Profundidad (m)",
-                    },
-                    markers=True,
-                    text="Nodo",
-                )
-                fig_abs.update_yaxes(
-                    autorange="reversed", range=[profundidad_instalacion, 0]
-                )
-                st.plotly_chart(fig_abs, use_container_width=True)
-
-            # 4. MEAN ANALYSIS
-            with tab_mean:
-                fig_mean = go.Figure()
-                fig_mean.add_trace(
-                    go.Scatter(
-                        x=df["Disp_Acum_A (mm)"],
-                        y=df["Profundidad (m)"],
-                        mode="lines+markers+text",
-                        name="Promedio Acumulado A (mm)",
-                        text=df["Nodo"],
-                        textposition="top right",
-                        line=dict(color="blue", width=2),
-                    )
-                )
-                fig_mean.add_trace(
-                    go.Scatter(
-                        x=df["Disp_Acum_B (mm)"],
-                        y=df["Profundidad (m)"],
-                        mode="lines+markers+text",
-                        name="Promedio Acumulado B (mm)",
-                        text=df["Nodo"],
-                        textposition="top right",
-                        line=dict(color="green", width=2),
-                    )
-                )
-                fig_mean.update_layout(
-                    title="Análisis Estadístico Promedio por Perfil",
-                    xaxis_title="Desplazamiento Promedio (mm)",
-                    yaxis_title="Profundidad (m)",
-                    yaxis=dict(autorange="reversed"),
-                    template="plotly_white",
-                )
-                fig_mean.add_vline(x=0, line_dash="dash", line_color="red")
-                st.plotly_chart(fig_mean, use_container_width=True)
-
-            # 5. TIME PLOT
-            with tab_time:
-                nodos_disp = [f"Axis A {n.split(' ')[1]}" for n in nodos_lista]
-                nodo_sel = st.selectbox(
-                    "Selecciona el Sensor a evaluar en el tiempo:", nodos_disp
-                )
-                fig_time = px.line(
-                    df_clean,
-                    x="TIMESTAMP",
-                    y=nodo_sel,
-                    title=f"Evolución Temporal en {nodo_sel}",
-                    labels={"TIMESTAMP": "Fecha / Hora", nodo_sel: "sin(θ)"},
-                )
-                st.plotly_chart(fig_time, use_container_width=True)
-
-            # 6. TASA DE DEFORMACIÓN / VELOCIDAD DE MOVIMIENTO
-            with tab_vel:
-                st.subheader(
-                    "🚀 Tasa de Deformación / Velocidad de Movimiento"
-                )
-
-                if not usar_promedio_mean:
-                    try:
-                        t_b = pd.to_datetime(fecha_base)
-                        t_a = pd.to_datetime(fecha_sel)
-                        dias_transcurridos = (t_a - t_b).days
-                    except Exception:
-                        dias_transcurridos = 0
-                else:
-                    dias_transcurridos = 30
-
-                if dias_transcurridos <= 0:
-                    st.warning(
-                        "⚠️ Para calcular la tasa de velocidad, la **Lectura ACTUAL** debe ser posterior en el tiempo a la **Lectura BASE**."
-                    )
-                else:
-                    meses_transcurridos = dias_transcurridos / 30.4375
-
-                    df["Velocidad_A (mm/mes)"] = (
-                        df["Disp_Acum_A (mm)"] / meses_transcurridos
-                    )
-                    df["Velocidad_B (mm/mes)"] = (
-                        df["Disp_Acum_B (mm)"] / meses_transcurridos
-                    )
-
-                    idx_max = df["Velocidad_A (mm/mes)"].abs().idxmax()
-                    nodo_critico = df.loc[idx_max, "Nodo"]
-                    vel_max = df.loc[idx_max, "Velocidad_A (mm/mes)"]
-                    prof_critica = df.loc[idx_max, "Profundidad (m)"]
-                    disp_max = df.loc[idx_max, "Disp_Acum_A (mm)"]
-
-                    kpi1, kpi2, kpi3 = st.columns(3)
-                    kpi1.metric(
-                        "Tiempo Transcurrido",
-                        f"{dias_transcurridos} días",
-                        f"{meses_transcurridos:.1f} meses",
-                    )
-                    kpi2.metric(
-                        f"Velocidad Máxima ({nodo_critico})",
-                        f"{abs(vel_max):.3f} mm/mes",
-                        f"A {prof_critica:.2f} m prof.",
-                        delta_color="off",
-                    )
-                    kpi3.metric(
-                        "Desplazamiento Acumulado Máx.",
-                        f"{disp_max:.2f} mm",
-                        "Eje A",
-                    )
-
-                    vel_abs = abs(vel_max)
-                    if vel_abs < 0.5:
-                        st.success(
-                            "🟢 **Estado: ESTABLE (Alerta Verde)** — La velocidad de deformación es menor a 0.5 mm/mes. Comportamiento dentro de tolerancias normales."
-                        )
-                    elif 0.5 <= vel_abs <= 2.0:
-                        st.warning(
-                            "🟡 **Estado: PRECAUCIÓN (Alerta Amarilla)** — Velocidad entre 0.5 y 2.0 mm/mes. Se sugiere monitorear con mayor frecuencia."
-                        )
-                    else:
-                        st.error(
-                            "🔴 **Estado: CRÍTICO (Alerta Roja)** — Velocidad superior a 2.0 mm/mes. Aceleración registrada. Notificar al especialista geotécnico."
-                        )
-
-                    fig_vel = go.Figure()
-                    fig_vel.add_trace(
-                        go.Scatter(
-                            x=df["Velocidad_A (mm/mes)"],
-                            y=df["Profundidad (m)"],
-                            mode="lines+markers+text",
-                            name="Velocidad Eje A (mm/mes)",
-                            text=df["Nodo"],
-                            textposition="top right",
-                            line=dict(color="#2ca02c", width=2.5),
-                            marker=dict(size=8, symbol="diamond"),
-                        )
-                    )
-                    fig_vel.add_vline(
-                        x=0, line_dash="dash", line_color="gray", opacity=0.7
-                    )
-                    fig_vel.update_layout(
-                        title=f"Perfil de Velocidad de Movimiento [{fecha_sel} vs Base: {fecha_base}]",
-                        xaxis_title="Velocidad de Deformación (mm/mes)",
-                        yaxis_title="Profundidad (m)",
-                        yaxis=dict(autorange="reversed"),
-                        template="plotly_white",
-                        height=550,
-                    )
-                    st.plotly_chart(fig_vel, use_container_width=True)
-
-            # 7. VECTOR PLOT
-            with tab_vector:
-                fig_vec = px.line(
-                    df,
-                    x="Vector_Resultante (mm)",
-                    y="Profundidad (m)",
-                    title=f"Vector Resultante de Desplazamiento (A + B) [{fecha_sel}]",
-                    labels={
-                        "Vector_Resultante (mm)": "Magnitud Resultante (mm)",
-                        "Profundidad (m)": "Profundidad (m)",
-                    },
-                    markers=True,
-                    text="Nodo",
-                )
-                fig_vec.update_yaxes(
-                    autorange="reversed", range=[profundidad_max_evaluar, 0]
-                )
-                st.plotly_chart(fig_vec, use_container_width=True)
-
-            # 8. POLAR PLOT
-            with tab_polar:
-                fig_polar = px.scatter(
-                    df,
-                    x="Disp_Acum_A (mm)",
-                    y="Disp_Acum_B (mm)",
-                    color="Nodo",
-                    text="Nodo",
-                    title=f"Vista en Planta / Deformación Bi-Axial (A vs B) [{fecha_sel}]",
-                    labels={
-                        "Disp_Acum_A (mm)": "Eje A (mm)",
-                        "Disp_Acum_B (mm)": "Eje B (mm)",
-                    },
-                )
-                fig_polar.add_hline(y=0, line_dash="dash", line_color="gray")
-                fig_polar.add_vline(x=0, line_dash="dash", line_color="gray")
-                st.plotly_chart(fig_polar, use_container_width=True)
-
-            # 9. MARCO NORMATIVO Y FUNDAMENTO TÉCNICO
-            with tab_normas:
-                st.subheader("📖 Marco Normativo y Fundamentos Geotécnicos")
-
-                col_n1, col_n2 = st.columns(2)
-
-                with col_n1:
-                    st.markdown("""
-                    ### 📐 Norma ASTM D6230
-                    *Standard Test Method for Monitoring Ground Movement Using Inclinometers*
-
-                    El procesamiento matemático ejecutado en esta plataforma sigue estrictamente las especificaciones de la norma internacional **ASTM D6230**:
-
-                    1. **Geometría del Sensor:** La deformación incremental por tramo ($\delta_i$) se calcula convirtiendo la lectura de salida en seno del ángulo ($\sin\\theta$) a desplazamiento lineal mediante:
-                       $$\delta_i = (\sin\\theta_{\text{actual}} - \sin\\theta_{\text{base}}) \times L$$
-                       *Donde $L$ es la distancia entre centros de sensores ($1.98\text{ m} = 1980\text{ mm}$).*
-
-                    2. **Condición de Borde Fijo (Anclaje Inferior):** De acuerdo con el estándar, el extremo inferior empotrado en terreno firme o roca sana es considerado como el **origen estático inamovible ($0.00\text{ mm}$)**, acumulando los desplazamientos de abajo hacia arriba (`bottom-up`).
-                    """)
-
-                with col_n2:
-                    st.markdown("""
-                    ### 🚦 Umbrales de Seguridad (Dunnicliff, 1993)
-                    *Geotechnical Instrumentation for Monitoring Field Performance*
-
-                    Los semáforos de alerta configurados en la pestaña **Tasa de Deformación** se fundamentan en los criterios de velocidad recomendados por Dunnicliff y el US Army Corps of Engineers (USACE):
-
-                    * **🟢 Alerta Verde (< 0.5 mm/mes):** Movimientos dentro del rango de variaciones elásticas normales del terreno o fluctuaciones por dilatación térmica.
-                    * **🟡 Alerta Amarilla (0.5 – 2.0 mm/mes):** Tasa de deformación continua observable. Se requiere incrementar la frecuencia de monitoreo y evaluar condiciones hidráulicas/carga.
-                    * **🔴 Alerta Roja (> 2.0 mm/mes):** Tasa de aceleración crítica de la masa del terreno. Requiere aviso inmediato al especialista geotécnico para implementar medidas de mitigación.
-                    """)
-
-                st.info(
-                    "💡 **Nota de Cumplimiento:** El módulo de depuración automática remueve lecturas erróneas fuera del rango $[-0.5, 0.5] \\sin\\theta$ o códigos de falla del datalogger (`0.999998`), cumpliendo con los controles de calidad de datos exigidos por la norma."
-                )
-
-            # ---------------------------------------------------------
-            # 4. TABLA DE RESULTADOS PROCESADOS CON DATOS GEORREFERENCIADOS
-            # ---------------------------------------------------------
-            st.markdown("---")
-            st.subheader(
-                f"📋 Tabla de Desplazamientos Procesados — Registro: {fecha_sel} vs Base: {fecha_base}"
-            )
-            st.dataframe(df, use_container_width=True)
-        else:
-            st.warning("La profundidad seleccionada es menor al primer nodo.")
-
+    cols = {}
+    if auto:
+        for c in df.columns:
+            clase = _clasificar_col_sonda(c)
+            if clase and clase not in cols:
+                cols[clase] = c
+    elif mapeo and all(mapeo.get(k) in df.columns for k in ("prof", "A0", "A180")):
+        cols = {k: v for k, v in mapeo.items() if v and v in df.columns}
     else:
-        st.error(
-            "El archivo cargado no contiene columnas reconocibles de sensores DT2485 ni CR6."
-        )
-else:
-    st.info(
-        "👈 Carga un archivo CSV (DT2485 o CR6/ELGL4000) para habilitar la suite IncliAnalysis."
+        raise FaltaMapeo(list(df.columns))
+
+    num = lambda k: (pd.to_numeric(df[cols[k]], errors="coerce").to_numpy(float)
+                     if k in cols else np.full(len(df), np.nan))
+    tabla = pd.DataFrame({k: num(k) for k in ("prof", "A0", "A180", "B0", "B180")})
+    tabla = tabla.dropna(subset=["prof"]).dropna(subset=["A0", "A180"], how="all")
+    tabla = tabla.sort_values("prof").drop_duplicates("prof")
+
+    meta = _metadatos(lineas[:idx], sep)
+    pozo, fecha_txt, hora_txt = None, None, None
+    for k, v in meta.items():
+        kl = k.lower()
+        if pozo is None and re.search(r"bore|hole|pozo|sondeo|incl|name|nombre", kl) \
+                and "file" not in kl:
+            pozo = v
+        elif fecha_txt is None and re.search(r"date|fecha", kl):
+            fecha_txt = v
+        elif hora_txt is None and re.search(r"^time|hora", kl):
+            hora_txt = v
+    fecha = pd.NaT
+    if fecha_txt:
+        texto = f"{fecha_txt} {hora_txt}" if hora_txt and ":" not in fecha_txt else fecha_txt
+        fecha = pd.to_datetime(texto, errors="coerce", dayfirst=dayfirst)
+    if pd.isna(fecha):
+        fecha = _fecha_de_nombre(nombre)
+
+    return {
+        "archivo": nombre,
+        "pozo": pozo or re.sub(r"\.csv$", "", nombre, flags=re.I),
+        "fecha": fecha,
+        "tabla": tabla,
+        "tiene_b": bool(tabla[["B0", "B180"]].notna().any().all()),
+        "meta": meta,
+    }
+
+
+def a_seno(x, unidad):
+    f = UNIDADES_SONDA[unidad]
+    return np.sin(np.radians(x)) if f is None else x * f
+
+
+def armar_sonda(lecturas, unidad, L):
+    """Convierte varias lecturas de sonda en matrices (tiempo × profundidad)."""
+    profs = np.unique(np.round(np.concatenate([l["tabla"]["prof"].to_numpy() for l in lecturas]), 3))
+    T, S = len(lecturas), len(profs)
+    A, B, CA, CB = (np.full((T, S), np.nan) for _ in range(4))
+    for t, lec in enumerate(lecturas):
+        tb = lec["tabla"]
+        pos = np.searchsorted(profs, np.round(tb["prof"].to_numpy(), 3))
+        a0, a180 = tb["A0"].to_numpy(), tb["A180"].to_numpy()
+        b0, b180 = tb["B0"].to_numpy(), tb["B180"].to_numpy()
+        # Lectura combinada (cancela el offset de la sonda) y checksum
+        A[t, pos] = (a_seno(a0, unidad) - a_seno(a180, unidad)) / 2
+        B[t, pos] = (a_seno(b0, unidad) - a_seno(b180, unidad)) / 2
+        CA[t, pos] = a0 + a180
+        CB[t, pos] = b0 + b180
+    uniaxial = np.all(np.isnan(B))
+    if uniaxial:
+        B = np.zeros_like(A)
+    return {
+        "fuente": "Sonda manual RST",
+        "tiempos": pd.DatetimeIndex([l["fecha"] for l in lecturas]),
+        "A": A, "B": B, "CA": CA, "CB": CB, "temp": None,
+        "tops": profs, "L": np.full(S, L), "bottoms": profs + L,
+        "etiquetas": [f"{p:.2f} m" for p in profs],
+        "archivos": [l["archivo"] for l in lecturas],
+        "uniaxial": uniaxial,
+    }
+
+
+# =========================================================
+# MOTOR DE CÁLCULO (COMÚN PARA IPI Y SONDA)
+# =========================================================
+def acumulado(dsin, L):
+    """dsin: (..., S) de arriba hacia abajo; L: (S,) en m.
+    Devuelve (..., S+1) en mm: desplazamiento en la parte superior de cada tramo
+    y, al final, el fondo (base fija = 0)."""
+    inc = np.nan_to_num(dsin) * L * 1000.0
+    cum = np.flip(np.cumsum(np.flip(inc, axis=-1), axis=-1), axis=-1)
+    return np.concatenate([cum, np.zeros(cum.shape[:-1] + (1,))], axis=-1)
+
+
+def corregir_bias(dsin, tops, z_estable):
+    """Bias shift: resta a cada lectura el cambio promedio en la zona estable (prof >= z)."""
+    zona = tops >= z_estable
+    if not zona.any():
+        return dsin, np.zeros(dsin.shape[:-1])
+    bias = np.nan_to_num(np.asarray(_nanmean(dsin[..., zona], axis=-1)))
+    return dsin - bias[..., None], bias
+
+
+def recortar(cj, zmax):
+    """Evalúa solo hasta zmax: el fondo del último tramo incluido se toma como base fija."""
+    if not zmax or zmax <= 0:
+        return cj
+    keep = cj["bottoms"] <= zmax + 1e-6
+    if not keep.any():
+        return None
+    out = dict(cj)
+    for k in ("A", "B", "CA", "CB", "temp"):
+        if out.get(k) is not None:
+            out[k] = out[k][:, keep]
+    for k in ("tops", "bottoms", "L"):
+        out[k] = out[k][keep]
+    out["etiquetas"] = [e for e, kp in zip(cj["etiquetas"], keep) if kp]
+    if "qc" in out:
+        out["qc"] = out["qc"].loc[keep].reset_index(drop=True)
+    return out
+
+
+def procesar(cj, idx_base, idx_act, z_bias=None):
+    A, B, L, tops = cj["A"], cj["B"], cj["L"], cj["tops"]
+    baseA, baseB = _nanmean(A[idx_base], 0), _nanmean(B[idx_base], 0)
+    actA, actB = _nanmean(A[idx_act], 0), _nanmean(B[idx_act], 0)
+    dA_all, dB_all = A - baseA, B - baseB
+    dA, dB = actA - baseA, actB - baseB
+    biasA_all = biasB_all = None
+    if z_bias is not None:
+        dA_all, biasA_all = corregir_bias(dA_all, tops, z_bias)
+        dB_all, biasB_all = corregir_bias(dB_all, tops, z_bias)
+        dA, _ = corregir_bias(dA, tops, z_bias)
+        dB, _ = corregir_bias(dB, tops, z_bias)
+    t = cj["tiempos"]
+    return {
+        "dA": dA, "dB": dB,
+        "incA": np.nan_to_num(dA) * L * 1000, "incB": np.nan_to_num(dB) * L * 1000,
+        "cumA": acumulado(dA, L), "cumB": acumulado(dB, L),
+        "cumA_all": acumulado(dA_all, L), "cumB_all": acumulado(dB_all, L),
+        "absA": acumulado(actA, L), "absB": acumulado(actB, L),
+        "actA": actA, "actB": actB,
+        "faltantes": np.isnan(dA) | np.isnan(dB),
+        "biasA_all": biasA_all, "biasB_all": biasB_all,
+        "t_base": t[idx_base].mean(), "t_act": t[idx_act].mean(), "t_fin": t[idx_act].max(),
+        "prof": np.append(tops, cj["bottoms"][-1]),
+    }
+
+
+def velocidad(tiempos, serie, t_fin, ventana_dias):
+    """Pendiente por mínimos cuadrados (mm/mes) de las lecturas dentro de la ventana."""
+    t = np.asarray((tiempos - t_fin) / pd.Timedelta(days=1), dtype=float)
+    sel = (t <= 1e-9) & (t >= -ventana_dias)
+    if np.unique(np.round(t[sel], 6)).size < 2:
+        return None, int(sel.sum())
+    x, y = t[sel], serie[sel]
+    xm = x - x.mean()
+    pend = (xm[:, None] * (y - y.mean(axis=0))).sum(axis=0) / (xm ** 2).sum()
+    return pend * DIAS_POR_MES, int(sel.sum())
+
+
+def rotar(a, b, az_grados):
+    """A/B -> Norte/Este. Convención: B+ a 90° en sentido horario de A+ (vista en planta)."""
+    az = np.radians(az_grados)
+    return a * np.cos(az) - b * np.sin(az), a * np.sin(az) + b * np.cos(az)
+
+
+def direccion(n, e):
+    return (np.degrees(np.arctan2(e, n)) + 360) % 360
+
+
+# =========================================================
+# GRÁFICAS
+# =========================================================
+def _rango_sim(*arrs):
+    vals = [np.nanmax(np.abs(a)) for a in arrs if a is not None and np.size(a)]
+    m = max(vals + [0.0])
+    m = m * 1.15 if m > 0 else 1.0
+    return [-m, m]
+
+
+def _traza(x, y, nombre, color, ancho=2.0, texto=None, dash=None, modo="lines+markers"):
+    return go.Scatter(
+        x=x, y=y, name=nombre, mode=modo, text=texto,
+        line=dict(color=color, width=ancho, dash=dash), marker=dict(size=6),
+        hovertemplate="%{x:.3f}<br>%{y:.2f} m<extra>" + nombre + "</extra>",
     )
+
+
+def fig_perfil(trazas, titulo, xlab, zmax, simetrico=True):
+    fig = go.Figure(trazas)
+    fig.update_yaxes(title="Profundidad (m)", range=[zmax * 1.03, -zmax * 0.02], autorange=False)
+    xs = [np.asarray(tr.x, float) for tr in trazas]
+    if simetrico:
+        fig.update_xaxes(range=_rango_sim(*xs))
+    fig.add_vline(x=0, line_dash="dash", line_color="gray", opacity=0.6)
+    fig.update_layout(title=titulo, xaxis_title=xlab, template="plotly_white", height=620,
+                      legend=dict(orientation="h", y=-0.12), margin=dict(t=60))
+    return fig
+
+
+def _fmt(t):
+    return pd.Timestamp(t).strftime("%Y-%m-%d %H:%M")
+
+
+# =========================================================
+# INTERFAZ
+# =========================================================
+def _def(k, v):
+    st.session_state.setdefault(k, v)
+
+
+def barra_lateral():
+    sb = st.sidebar
+    cfg = {}
+
+    # --- Ficha guardada ---
+    with sb.expander("💾 Ficha del pozo (cargar / guardar)"):
+        up = st.file_uploader("Cargar ficha (.json)", type=["json"], key="ficha_up")
+        if up is not None and st.session_state.get("_ficha_id") != f"{up.name}{up.size}":
+            datos = json.load(up)
+            for k, v in datos.items():
+                st.session_state["f_" + k] = float(v) if isinstance(v, (int, float)) \
+                    and not isinstance(v, bool) and k not in ("nodo1",) else v
+            st.session_state["_ficha_id"] = f"{up.name}{up.size}"
+
+    cfg["modo"] = sb.radio(
+        "Fuente de datos",
+        ["Inclinómetro IPI (DT2485)", "Sonda manual RST", "Comparación IPI vs sonda"],
+    )
+    usa_ipi = cfg["modo"] != "Sonda manual RST"
+    usa_sonda = cfg["modo"] != "Inclinómetro IPI (DT2485)"
+
+    sb.header("📍 Ficha técnica")
+    _def("f_pozo", "PROYECTO")
+    _def("f_este", 500000.0)
+    _def("f_norte", 2800000.0)
+    _def("f_cota", 150.0)
+    cfg["pozo"] = sb.text_input("Identificador del pozo", key="f_pozo")
+    cfg["este"] = sb.number_input("Coordenada Este (X / UTM)", format="%.2f", key="f_este")
+    cfg["norte"] = sb.number_input("Coordenada Norte (Y / UTM)", format="%.2f", key="f_norte")
+    cfg["cota"] = sb.number_input("Cota del brocal Z (msnm)", format="%.2f", key="f_cota")
+
+    cfg["dayfirst"] = sb.checkbox("Fechas en formato día/mes/año", value=False)
+
+    if usa_ipi:
+        sb.header("📡 Cadena IPI (DT2485)")
+        cfg["archivo_ipi"] = sb.file_uploader("CSV del DT2485", type=["csv", "txt", "dat"], key="up_ipi")
+        _def("f_az_ipi", 0.0)
+        _def("f_prof_ipi", 23.77)
+        _def("f_offset_ipi", 0.0)
+        _def("f_nodo1", "Superficie (arriba)")
+        cfg["az_ipi"] = sb.number_input("Azimut del eje A+ (°)", key="f_az_ipi")
+        cfg["prof_ipi"] = sb.number_input("Longitud total de la cadena (m)", format="%.2f",
+                                          min_value=0.1, key="f_prof_ipi")
+        cfg["offset_ipi"] = sb.number_input("Prof. del tope del nodo superior (m)", format="%.2f",
+                                            min_value=0.0, key="f_offset_ipi")
+        cfg["nodo1"] = sb.radio("El nodo 1 está en:", ["Superficie (arriba)", "Fondo (abajo)"],
+                                key="f_nodo1")
+        cfg["umbral"] = sb.number_input("Rango válido |sin θ| ≤", value=0.3, min_value=0.01,
+                                        max_value=1.0, step=0.05,
+                                        help="Lecturas fuera de este rango se descartan.")
+        cfg["picos"] = sb.checkbox(
+            "Filtrar picos aislados", value=False,
+            help="Mediana móvil en el tiempo por sensor. Revisa la pestaña de calidad: "
+                 "un filtro agresivo podría ocultar un movimiento real.")
+    else:
+        cfg["archivo_ipi"] = None
+
+    if usa_sonda:
+        sb.header("🔦 Sonda manual RST")
+        cfg["archivos_sonda"] = sb.file_uploader(
+            "CSV de la app del celular (uno por lectura)", type=["csv", "txt"],
+            accept_multiple_files=True, key="up_sonda")
+        _def("f_az_sonda", 0.0)
+        cfg["az_sonda"] = sb.number_input("Azimut de la ranura A0 (°)", key="f_az_sonda")
+        cfg["unidad"] = sb.selectbox("Unidades de las lecturas", list(UNIDADES_SONDA),
+                                     help="Confirmar con el archivo exportado por la app.")
+        cfg["L_sonda"] = sb.number_input("Intervalo de lectura / base de la sonda (m)",
+                                         value=0.5, min_value=0.1, format="%.3f")
+        cfg["usar_bias"] = sb.checkbox("Corrección de bias shift", value=False,
+                                       help="Supone que el tramo inferior (zona estable) no se mueve.")
+        cfg["z_bias"] = sb.number_input("Zona estable desde (m)", value=0.0, min_value=0.0,
+                                        format="%.2f", disabled=not cfg["usar_bias"])
+    else:
+        cfg["archivos_sonda"] = []
+
+    sb.header("🎯 Análisis")
+    cfg["zmax"] = sb.number_input("Evaluar hasta profundidad (m) — 0 = todo", value=0.0,
+                                  min_value=0.0, format="%.2f",
+                                  help="El fondo del último tramo incluido se toma como base fija.")
+    cfg["usar_mean"] = sb.checkbox("Promediar varias lecturas (Mean)", value=False)
+    cfg["componentes"] = sb.radio("Componentes a graficar", ["Ejes A / B", "Norte / Este"])
+    cfg["ventana"] = sb.number_input("Ventana para velocidad (días)", value=30, min_value=1)
+    c1, c2 = sb.columns(2)
+    cfg["u_verde"] = c1.number_input("Verde < (mm/mes)", value=0.5, min_value=0.0)
+    cfg["u_rojo"] = c2.number_input("Rojo > (mm/mes)", value=2.0, min_value=0.0)
+    sb.caption("Ajusta los umbrales a los del plan de auscultación de la presa.")
+
+    ficha = {k[2:]: v for k, v in st.session_state.items() if k.startswith("f_")}
+    if "L_actual" in st.session_state:
+        ficha["L"] = st.session_state["L_actual"]
+    sb.download_button("💾 Guardar ficha (.json)", json.dumps(ficha, indent=2, ensure_ascii=False),
+                       file_name=f"ficha_{cfg['pozo']}.json", mime="application/json")
+    return cfg
+
+
+@st.cache_data(show_spinner=False)
+def _leer_dt2485_cache(raw, dayfirst):
+    return leer_dt2485(raw, dayfirst)
+
+
+@st.cache_data(show_spinner=False)
+def _leer_sonda_cache(raw, nombre, dayfirst, mapeo_json):
+    return leer_sonda(raw, nombre, dayfirst, mapeo_json)
+
+
+def cargar_ipi(cfg):
+    try:
+        d = _leer_dt2485_cache(cfg["archivo_ipi"].getvalue(), cfg["dayfirst"])
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo leer el archivo del DT2485: {e}")
+        return None
+    if len(d["tiempos"]) == 0:
+        st.error("El archivo no tiene lecturas con fecha válida. Revisa el formato de fecha.")
+        return None
+
+    A, malasA, picosA = limpiar(d["A"], cfg["umbral"], cfg["picos"])
+    if d["uniaxial"]:
+        B, malasB, picosB = d["B"], np.zeros(len(d["nodos"]), int), np.zeros(len(d["nodos"]), int)
+    else:
+        B, malasB, picosB = limpiar(d["B"], cfg["umbral"], cfg["picos"])
+
+    N = len(d["nodos"])
+    st.info(
+        f"**DT2485:** {N} nodos {'(uniaxial, solo eje A)' if d['uniaxial'] else '(biaxial)'} · "
+        f"{len(d['tiempos'])} lecturas del {_fmt(d['tiempos'][0])} al {_fmt(d['tiempos'][-1])}"
+        + (f" · {d['filas_sin_fecha']} filas sin fecha válida descartadas" if d["filas_sin_fecha"] else "")
+    )
+    total = int(malasA.sum() + malasB.sum() + picosA.sum() + picosB.sum())
+    if total:
+        st.warning(f"🧹 Se descartaron **{total} lecturas** (rango, código de falla o picos). "
+                   "Detalle por nodo en la pestaña *Calidad de datos*.")
+
+    # --- Geometría ---
+    orden = list(range(N)) if cfg["nodo1"].startswith("Superficie") else list(range(N))[::-1]
+    L_guardada = st.session_state.get("f_L")
+    L0 = [cfg["prof_ipi"] / N] * N
+    L_ini = L_guardada if isinstance(L_guardada, list) and len(L_guardada) == N else L0
+    geo = pd.DataFrame({"Nodo": [f"Nodo {d['nodos'][i]}" for i in orden],
+                        "Longitud del tramo (m)": L_ini})
+    with st.expander("⚙️ Geometría de la cadena IPI (de arriba hacia abajo)"):
+        st.caption("Por defecto todos los tramos miden lo mismo (longitud total / nodos). "
+                   "Edita la longitud si la cadena tiene tramos distintos.")
+        geo = st.data_editor(geo, disabled=["Nodo"], hide_index=True,
+                             key=f"geo_{N}_{cfg['nodo1']}_{cfg['prof_ipi']}")
+    L = pd.to_numeric(geo["Longitud del tramo (m)"], errors="coerce").fillna(L0[0]).to_numpy(float)
+    L = np.where(L > 0, L, L0[0])
+    st.session_state["L_actual"] = L.tolist()
+    tops = cfg["offset_ipi"] + np.cumsum(L) - L
+
+    qc = pd.DataFrame({
+        "Nodo": geo["Nodo"],
+        "Descartadas A (rango/código)": malasA[orden],
+        "Picos A": picosA[orden],
+        "Descartadas B (rango/código)": malasB[orden],
+        "Picos B": picosB[orden],
+    })
+    return {
+        "fuente": "IPI DT2485",
+        "tiempos": d["tiempos"],
+        "A": A[:, orden], "B": B[:, orden],
+        "temp": d["temp"][:, orden] if d["temp"] is not None else None,
+        "tops": tops, "L": L, "bottoms": tops + L,
+        "etiquetas": list(geo["Nodo"]),
+        "uniaxial": d["uniaxial"], "qc": qc,
+    }
+
+
+def cargar_sonda(cfg):
+    archivos = cfg["archivos_sonda"]
+    mapeo = st.session_state.get("mapeo_sonda", "")
+    lecturas, pendientes = [], []
+    for f in archivos:
+        try:
+            lecturas.append(_leer_sonda_cache(f.getvalue(), f.name, cfg["dayfirst"], mapeo))
+        except FaltaMapeo as e:
+            pendientes.append((f.name, e.columnas))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo leer {f.name}: {e}")
+
+    if pendientes:
+        nombre, columnas = pendientes[0]
+        st.warning(f"No se reconocieron automáticamente las columnas de **{nombre}** "
+                   f"({len(pendientes)} archivo(s)). Indica qué columna es cada una:")
+        opc = ["—"] + columnas
+        cols = st.columns(5)
+        sel = {k: cols[i].selectbox(k, opc, key=f"map_{k}")
+               for i, k in enumerate(["prof", "A0", "A180", "B0", "B180"])}
+        if st.button("Aplicar mapeo de columnas"):
+            st.session_state["mapeo_sonda"] = json.dumps(
+                {k: (v if v != "—" else None) for k, v in sel.items()})
+            st.rerun()
+    if not lecturas:
+        return None
+
+    meta = pd.DataFrame({
+        "Archivo": [l["archivo"] for l in lecturas],
+        "Pozo": [l["pozo"] for l in lecturas],
+        "Fecha": [l["fecha"] for l in lecturas],
+        "Puntos": [len(l["tabla"]) for l in lecturas],
+        "Eje B": ["Sí" if l["tiene_b"] else "No" for l in lecturas],
+    })
+    with st.expander("🗂️ Lecturas de sonda cargadas (corrige pozo o fecha si hace falta)",
+                     expanded=meta["Fecha"].isna().any()):
+        meta = st.data_editor(
+            meta, hide_index=True, disabled=["Archivo", "Puntos", "Eje B"],
+            column_config={"Fecha": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")},
+            key="meta_sonda_" + "|".join(meta["Archivo"]),
+        )
+    for l, (_, fila) in zip(lecturas, meta.iterrows()):
+        l["pozo"], l["fecha"] = fila["Pozo"], pd.to_datetime(fila["Fecha"])
+
+    sin_fecha = [l["archivo"] for l in lecturas if pd.isna(l["fecha"])]
+    if sin_fecha:
+        st.warning("Sin fecha (no se usan hasta que la captures arriba): " + ", ".join(sin_fecha))
+    lecturas = [l for l in lecturas if pd.notna(l["fecha"])]
+    if not lecturas:
+        return None
+
+    pozos = sorted({str(l["pozo"]) for l in lecturas})
+    pozo = st.selectbox("Pozo de la sonda a analizar", pozos) if len(pozos) > 1 else pozos[0]
+    lecturas = sorted([l for l in lecturas if str(l["pozo"]) == pozo], key=lambda l: l["fecha"])
+
+    cj = armar_sonda(lecturas, cfg["unidad"], cfg["L_sonda"])
+    paso = np.diff(cj["tops"])
+    if paso.size and not np.allclose(paso, cfg["L_sonda"], atol=0.01):
+        st.warning(f"El espaciamiento de las lecturas (mediana {np.median(paso):.3f} m) no coincide "
+                   f"con el intervalo configurado ({cfg['L_sonda']:.3f} m). Revisa el intervalo.")
+    st.info(f"**Sonda RST — pozo {pozo}:** {len(lecturas)} lecturas, "
+            f"{len(cj['tops'])} profundidades ({cj['tops'][0]:.2f} a {cj['tops'][-1]:.2f} m)"
+            + (" · solo eje A" if cj["uniaxial"] else ""))
+    return cj
+
+
+def selector_lecturas(tiempos, usar_mean, key, titulo=""):
+    etq = [_fmt(t) for t in tiempos]
+    n = len(etq)
+    opciones = list(range(n))
+    if titulo:
+        st.markdown(f"**{titulo}**")
+    c1, c2 = st.columns(2)
+    if not usar_mean:
+        b = c1.selectbox("🟢 Lectura BASE (cero)", opciones, index=0,
+                         format_func=lambda i: etq[i], key=key + "_b")
+        a = c2.selectbox("🔴 Lectura ACTUAL", opciones, index=n - 1,
+                         format_func=lambda i: etq[i], key=key + "_a")
+        return [b], [a]
+    b = c1.multiselect("🟢 Lecturas BASE (promedio)", opciones, default=[0],
+                       format_func=lambda i: etq[i], key=key + "_mb")
+    a = c2.multiselect("🔴 Lecturas ACTUAL (promedio)", opciones, default=[n - 1],
+                       format_func=lambda i: etq[i], key=key + "_ma")
+    return (b or [0]), (a or [n - 1])
+
+
+def vista_individual(cj, az, cfg, key, es_sonda):
+    cj = recortar(cj, cfg["zmax"])
+    if cj is None:
+        st.warning("La profundidad a evaluar es menor que el primer tramo.")
+        return
+    tiempos = cj["tiempos"]
+    idx_b, idx_a = selector_lecturas(tiempos, cfg["usar_mean"], key)
+    z_bias = cfg["z_bias"] if es_sonda and cfg["usar_bias"] else None
+    r = procesar(cj, idx_b, idx_a, z_bias)
+    prof, zmax = r["prof"], r["prof"][-1]
+    etq_perfil = cj["etiquetas"] + ["Base fija"]
+    rotado = cfg["componentes"].startswith("Norte")
+
+    def comps(a, b):
+        if rotado:
+            return rotar(a, b, az), ("Norte", "Este")
+        return (a, b), ("Eje A", "Eje B")
+
+    txt_b = _fmt(r["t_base"]) + (f" (prom. {len(idx_b)})" if len(idx_b) > 1 else "")
+    txt_a = _fmt(r["t_act"]) + (f" (prom. {len(idx_a)})" if len(idx_a) > 1 else "")
+    dias = (r["t_act"] - r["t_base"]) / pd.Timedelta(days=1)
+    resul = np.hypot(r["cumA"], r["cumB"])
+    k_max = int(np.argmax(resul))
+    n_cur, e_cur = rotar(r["cumA"], r["cumB"], az)
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Base", txt_b)
+    m2.metric("Actual", txt_a)
+    m3.metric("Tiempo transcurrido", f"{dias:.1f} días", f"{dias / DIAS_POR_MES:.1f} meses",
+              delta_color="off")
+    m4.metric("Desplazamiento resultante máx.", f"{resul[k_max]:.2f} mm",
+              f"a {prof[k_max]:.2f} m · dir. {direccion(n_cur[k_max], e_cur[k_max]):.0f}°",
+              delta_color="off")
+    if dias <= 0:
+        st.warning("⚠️ La lectura ACTUAL debe ser posterior a la BASE.")
+    if r["faltantes"].any():
+        falt = [cj["etiquetas"][i] for i in np.where(r["faltantes"])[0]]
+        st.warning("⚠️ Tramos sin dato en la base o en la actual (se tomaron como 0 mm en el "
+                   "acumulado, lo que puede subestimar el movimiento): " + ", ".join(falt))
+
+    vA, nv = velocidad(tiempos, r["cumA_all"], r["t_fin"], cfg["ventana"])
+    vB, _ = velocidad(tiempos, r["cumB_all"], r["t_fin"], cfg["ventana"])
+
+    tabs = st.tabs(["📊 Acumulado", "📉 Incremental", "📐 Absoluto", "⏱️ Desplazamiento vs tiempo",
+                    "🚀 Velocidad", "🧭 Vista en planta", "🔎 Calidad de datos",
+                    "📋 Tabla y exportación", "📖 Metodología"])
+
+    # ---------- 1. Acumulado ----------
+    with tabs[0]:
+        extras = st.multiselect("Superponer otras lecturas (contra la misma base)",
+                                list(range(len(tiempos))), format_func=lambda i: _fmt(tiempos[i]),
+                                key=key + "_sup")
+        (c1, c2), (n1, n2) = comps(r["cumA"], r["cumB"])
+        cols = st.columns(3)
+        for j, (serie, nombre) in enumerate([(c1, n1), (c2, n2), (resul, "Resultante")]):
+            trazas = []
+            for i, k in enumerate(extras):
+                (e1, e2), _ = comps(r["cumA_all"][k], r["cumB_all"][k])
+                ex = [e1, e2, np.hypot(e1, e2)][j]
+                trazas.append(_traza(ex, prof, _fmt(tiempos[k]), PALETA[i % len(PALETA)], 1.3))
+            trazas.append(_traza(serie, prof, txt_a, COLOR_ACTUAL, 2.5, texto=etq_perfil))
+            cols[j].plotly_chart(fig_perfil(trazas, f"Acumulado — {nombre}", "mm", zmax,
+                                            simetrico=j < 2), key=f"{key}_cum{j}")
+
+    # ---------- 2. Incremental ----------
+    with tabs[1]:
+        (c1, c2), (n1, n2) = comps(r["incA"], r["incB"])
+        cols = st.columns(2)
+        for j, (serie, nombre) in enumerate([(c1, n1), (c2, n2)]):
+            trazas = []
+            for i, k in enumerate(extras):
+                incs = [r["cumA_all"][k][:-1] - r["cumA_all"][k][1:],
+                        r["cumB_all"][k][:-1] - r["cumB_all"][k][1:]]
+                (e1, e2), _ = comps(*incs)
+                trazas.append(_traza([e1, e2][j], cj["tops"], _fmt(tiempos[k]),
+                                     PALETA[i % len(PALETA)], 1.3))
+            trazas.append(_traza(serie, cj["tops"], txt_a, COLOR_ACTUAL, 2.5, texto=cj["etiquetas"]))
+            cols[j].plotly_chart(fig_perfil(trazas, f"Incremental por tramo — {nombre}", "mm", zmax),
+                                 key=f"{key}_inc{j}")
+        st.caption("Cada punto es el desplazamiento del tramo que inicia en esa profundidad. "
+                   "Un pico marca la profundidad donde se concentra el movimiento.")
+
+    # ---------- 3. Absoluto ----------
+    with tabs[2]:
+        (c1, c2), (n1, n2) = comps(r["absA"], r["absB"])
+        cols = st.columns(2)
+        for j, (serie, nombre) in enumerate([(c1, n1), (c2, n2)]):
+            cols[j].plotly_chart(
+                fig_perfil([_traza(serie, prof, txt_a, "#1f77b4", texto=etq_perfil)],
+                           f"Posición absoluta del ademe — {nombre}",
+                           "Desviación respecto a la vertical (mm)", zmax, simetrico=False),
+                key=f"{key}_abs{j}")
+        st.caption("Forma física de la tubería en la lectura actual (suma de L·sin θ desde el fondo). "
+                   "No es un desplazamiento: incluye la inclinación de instalación.")
+
+    # ---------- 4. Desplazamiento vs tiempo ----------
+    with tabs[3]:
+        jz = st.selectbox("Profundidad", list(range(len(prof))),
+                          format_func=lambda i: f"{prof[i]:.2f} m — {etq_perfil[i]}", key=key + "_tz")
+        (s1, s2), (n1, n2) = comps(r["cumA_all"][:, jz], r["cumB_all"][:, jz])
+        fig = go.Figure([
+            _traza(tiempos, s1, n1, "#1f77b4"),
+            _traza(tiempos, s2, n2, "#2ca02c"),
+            _traza(tiempos, np.hypot(s1, s2), "Resultante", COLOR_ACTUAL, 2.5),
+        ])
+        for t, color in ((r["t_base"], "green"), (r["t_act"], "red")):
+            fig.add_vline(x=pd.Timestamp(t).to_pydatetime(), line_dash="dot", line_color=color)
+        fig.update_traces(hovertemplate="%{x}<br>%{y:.2f} mm")
+        fig.update_layout(title=f"Desplazamiento acumulado a {prof[jz]:.2f} m",
+                          yaxis_title="mm", template="plotly_white", height=450)
+        st.plotly_chart(fig, key=f"{key}_time")
+        if cj.get("temp") is not None:
+            jt = min(jz, cj["temp"].shape[1] - 1)
+            figt = go.Figure([_traza(tiempos, cj["temp"][:, jt], f"Temp. {cj['etiquetas'][jt]}",
+                                     "#ff7f0e")])
+            figt.update_layout(title=f"Temperatura — {cj['etiquetas'][jt]}", yaxis_title="°C",
+                               template="plotly_white", height=300)
+            st.plotly_chart(figt, key=f"{key}_temp")
+            st.caption("Si el desplazamiento sube y baja junto con la temperatura, "
+                       "probablemente es deriva térmica del sensor y no movimiento real.")
+
+    # ---------- 5. Velocidad ----------
+    with tabs[4]:
+        if vA is None:
+            st.info(f"Se necesitan al menos 2 lecturas en los {cfg['ventana']} días previos a la "
+                    "lectura actual. Amplía la ventana de velocidad en la barra lateral.")
+        else:
+            vR = np.hypot(vA, vB)
+            kv = int(np.argmax(vR))
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Lecturas en la ventana", f"{nv}", f"{cfg['ventana']} días", delta_color="off")
+            k2.metric("Velocidad resultante máx.", f"{vR[kv]:.3f} mm/mes",
+                      f"a {prof[kv]:.2f} m", delta_color="off")
+            k3.metric("Velocidad media desde la base",
+                      f"{resul[k_max] / (dias / DIAS_POR_MES):.3f} mm/mes" if dias > 0 else "—",
+                      "en el punto de máx. desplazamiento", delta_color="off")
+            if vR[kv] < cfg["u_verde"]:
+                st.success(f"🟢 **VERDE** — velocidad < {cfg['u_verde']} mm/mes.")
+            elif vR[kv] <= cfg["u_rojo"]:
+                st.warning(f"🟡 **AMARILLO** — velocidad entre {cfg['u_verde']} y {cfg['u_rojo']} "
+                           "mm/mes. Aumentar la frecuencia de lectura y revisar condiciones.")
+            else:
+                st.error(f"🔴 **ROJO** — velocidad > {cfg['u_rojo']} mm/mes. "
+                         "Notificar al especialista geotécnico.")
+            (c1, c2), (n1, n2) = comps(vA, vB)
+            trazas = [_traza(c1, prof, n1, "#1f77b4"), _traza(c2, prof, n2, "#2ca02c"),
+                      _traza(vR, prof, "Resultante", COLOR_ACTUAL, 2.5, texto=etq_perfil)]
+            st.plotly_chart(fig_perfil(trazas, "Perfil de velocidad (pendiente en la ventana)",
+                                       "mm/mes", zmax), key=f"{key}_vel")
+            st.caption("La velocidad es la pendiente (mínimos cuadrados) del desplazamiento "
+                       "acumulado de las lecturas dentro de la ventana; refleja la tendencia reciente.")
+
+    # ---------- 6. Vista en planta ----------
+    with tabs[5]:
+        cols = st.columns(2)
+        fig = go.Figure(go.Scatter(
+            x=e_cur, y=n_cur, mode="lines+markers+text", text=[f"{p:.1f}" for p in prof],
+            textposition="top right",
+            marker=dict(size=8, color=prof, colorscale="Viridis", reversescale=True,
+                        colorbar=dict(title="Prof. (m)")),
+            hovertemplate="E %{x:.2f} mm<br>N %{y:.2f} mm<extra></extra>"))
+        rg = _rango_sim(e_cur, n_cur)
+        fig.update_layout(title=f"Planta del perfil acumulado — {txt_a}", template="plotly_white",
+                          xaxis=dict(title="Este (mm)", range=rg),
+                          yaxis=dict(title="Norte (mm)", range=rg, scaleanchor="x", scaleratio=1),
+                          height=520)
+        fig.add_hline(y=0, line_dash="dash", line_color="gray")
+        fig.add_vline(x=0, line_dash="dash", line_color="gray")
+        cols[0].plotly_chart(fig, key=f"{key}_planta")
+
+        jp = cols[1].selectbox("Trayectoria en el tiempo de la profundidad",
+                               list(range(len(prof))), format_func=lambda i: f"{prof[i]:.2f} m",
+                               key=key + "_tray")
+        n_all, e_all = rotar(r["cumA_all"][:, jp], r["cumB_all"][:, jp], az)
+        figt = go.Figure(go.Scatter(
+            x=e_all, y=n_all, mode="lines+markers", text=[_fmt(t) for t in tiempos],
+            marker=dict(size=6, color=np.arange(len(tiempos)), colorscale="Blues"),
+            hovertemplate="%{text}<br>E %{x:.2f} mm · N %{y:.2f} mm<extra></extra>"))
+        rg2 = _rango_sim(e_all, n_all)
+        figt.update_layout(title=f"Trayectoria a {prof[jp]:.2f} m", template="plotly_white",
+                           xaxis=dict(title="Este (mm)", range=rg2),
+                           yaxis=dict(title="Norte (mm)", range=rg2, scaleanchor="x", scaleratio=1),
+                           height=520)
+        figt.add_hline(y=0, line_dash="dash", line_color="gray")
+        figt.add_vline(x=0, line_dash="dash", line_color="gray")
+        cols[1].plotly_chart(figt, key=f"{key}_trayfig")
+        st.caption(f"Rotación con azimut A+ = {az:.2f}°, suponiendo B+ a 90° en sentido horario de A+. "
+                   "Verifica la convención de tu equipo; si el eje B sale invertido, la dirección "
+                   "en planta saldrá reflejada.")
+
+    # ---------- 7. Calidad de datos ----------
+    with tabs[6]:
+        if es_sonda:
+            kq = st.selectbox("Lectura", list(range(len(tiempos))), index=idx_a[-1],
+                              format_func=lambda i: f"{_fmt(tiempos[i])} — {cj['archivos'][i]}",
+                              key=key + "_qc")
+            cols = st.columns(2)
+            for j, (cs, nom) in enumerate([(cj["CA"], "A0 + A180"), (cj["CB"], "B0 + B180")]):
+                if np.all(np.isnan(cs[kq])):
+                    cols[j].info(f"Sin datos para {nom}.")
+                    continue
+                cols[j].plotly_chart(
+                    fig_perfil([_traza(cs[kq], cj["tops"], nom, "#9467bd")],
+                               f"Checksum {nom}", "unidades del instrumento", zmax, simetrico=False),
+                    key=f"{key}_cs{j}")
+            filas = []
+            for t in range(len(tiempos)):
+                fila = {"Fecha": _fmt(tiempos[t]), "Archivo": cj["archivos"][t]}
+                for cs, eje in ((cj["CA"], "A"), (cj["CB"], "B")):
+                    v = cs[t][np.isfinite(cs[t])]
+                    if v.size:
+                        med = np.median(v)
+                        mad = 1.4826 * np.median(np.abs(v - med))
+                        fila[f"Checksum {eje} medio"] = round(float(v.mean()), 5)
+                        fila[f"Checksum {eje} desv."] = round(float(v.std()), 5)
+                        fila[f"Puntos atípicos {eje}"] = int((np.abs(v - med) > max(4 * mad, 1e-9)).sum())
+                if r["biasA_all"] is not None:
+                    fila["Bias A aplicado (sin θ)"] = float(r["biasA_all"][t])
+                    fila["Bias B aplicado (sin θ)"] = float(r["biasB_all"][t])
+                filas.append(fila)
+            st.dataframe(pd.DataFrame(filas), hide_index=True)
+            st.caption("El checksum (A0 + A180) debe mantenerse casi constante con la profundidad. "
+                       "Saltos o mucha dispersión indican errores de lectura, sonda mal asentada "
+                       "o cambio de sonda; esa lectura debe revisarse antes de interpretarla.")
+        else:
+            st.dataframe(cj["qc"], hide_index=True)
+            jn = st.selectbox("Lectura cruda (sin θ) del nodo", list(range(len(cj["etiquetas"]))),
+                              format_func=lambda i: cj["etiquetas"][i], key=key + "_raw")
+            fig = go.Figure([_traza(tiempos, cj["A"][:, jn], "sin θ A", "#1f77b4")])
+            if not cj["uniaxial"]:
+                fig.add_trace(_traza(tiempos, cj["B"][:, jn], "sin θ B", "#2ca02c"))
+            fig.update_layout(title=f"Serie limpia — {cj['etiquetas'][jn]}", yaxis_title="sin θ",
+                              template="plotly_white", height=380)
+            st.plotly_chart(fig, key=f"{key}_rawfig")
+
+    # ---------- 8. Tabla y exportación ----------
+    with tabs[7]:
+        perfil = pd.DataFrame({
+            "Pozo": cfg["pozo"], "Fuente": cj["fuente"],
+            "Este_X": cfg["este"], "Norte_Y": cfg["norte"],
+            "Punto": etq_perfil,
+            "Profundidad (m)": prof,
+            "Cota (msnm)": cfg["cota"] - prof,
+            "Acum A (mm)": r["cumA"], "Acum B (mm)": r["cumB"],
+            "Acum Norte (mm)": n_cur, "Acum Este (mm)": e_cur,
+            "Resultante (mm)": resul,
+            "Dirección (°)": direccion(n_cur, e_cur),
+        })
+        if vA is not None:
+            perfil["Vel A (mm/mes)"] = vA
+            perfil["Vel B (mm/mes)"] = vB
+            perfil["Vel resultante (mm/mes)"] = np.hypot(vA, vB)
+        tramos = pd.DataFrame({
+            "Tramo": cj["etiquetas"],
+            "Prof. superior (m)": cj["tops"], "Prof. inferior (m)": cj["bottoms"],
+            "L (m)": cj["L"],
+            "sin θ A actual": r["actA"], "sin θ B actual": r["actB"],
+            "Δ sin θ A": r["dA"], "Δ sin θ B": r["dB"],
+            "Incremental A (mm)": r["incA"], "Incremental B (mm)": r["incB"],
+            "Sin dato": r["faltantes"],
+        })
+        st.subheader(f"Perfil — {txt_a} vs base {txt_b}")
+        st.dataframe(perfil.round(4), hide_index=True)
+        st.subheader("Tramos")
+        st.dataframe(tramos.round(6), hide_index=True)
+
+        nombre = f"{cfg['pozo']}_{pd.Timestamp(r['t_act']).strftime('%Y%m%d')}"
+        c1, c2 = st.columns(2)
+        c1.download_button("⬇️ Perfil (CSV)", perfil.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"perfil_{nombre}.csv", mime="text/csv")
+        try:
+            buf = io.BytesIO()
+            with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+                pd.DataFrame({
+                    "Campo": ["Pozo", "Fuente", "Este X", "Norte Y", "Cota brocal", "Azimut A+",
+                              "Lectura base", "Lectura actual"],
+                    "Valor": [cfg["pozo"], cj["fuente"], cfg["este"], cfg["norte"], cfg["cota"],
+                              az, txt_b, txt_a],
+                }).to_excel(xw, sheet_name="Ficha", index=False)
+                perfil.to_excel(xw, sheet_name="Perfil", index=False)
+                tramos.to_excel(xw, sheet_name="Tramos", index=False)
+            c2.download_button("⬇️ Reporte (Excel)", buf.getvalue(), file_name=f"reporte_{nombre}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        except ImportError:
+            c2.caption("Instala `openpyxl` para exportar a Excel.")
+
+    # ---------- 9. Metodología ----------
+    with tabs[8]:
+        st.markdown(METODOLOGIA)
+
+
+def vista_comparacion(cj_ipi, cj_son, cfg):
+    st.markdown("Compara el mismo pozo medido con la cadena IPI y con la sonda manual. "
+                "Ambos se rotan a **Norte / Este** con su propio azimut para poder superponerlos.")
+    cj_ipi, cj_son = recortar(cj_ipi, cfg["zmax"]), recortar(cj_son, cfg["zmax"])
+    if cj_ipi is None or cj_son is None:
+        st.warning("La profundidad a evaluar es menor que el primer tramo.")
+        return
+    bi, ai = selector_lecturas(cj_ipi["tiempos"], cfg["usar_mean"], "cmp_ipi", "Cadena IPI")
+    bs, as_ = selector_lecturas(cj_son["tiempos"], cfg["usar_mean"], "cmp_son", "Sonda manual")
+    ri = procesar(cj_ipi, bi, ai)
+    rs = procesar(cj_son, bs, as_, cfg["z_bias"] if cfg["usar_bias"] else None)
+    ni, ei = rotar(ri["cumA"], ri["cumB"], cfg["az_ipi"])
+    ns, es = rotar(rs["cumA"], rs["cumB"], cfg["az_sonda"])
+    zmax = max(ri["prof"][-1], rs["prof"][-1])
+    cols = st.columns(3)
+    for j, (xi, xs, nom) in enumerate([(ni, ns, "Norte"), (ei, es, "Este"),
+                                       (np.hypot(ni, ei), np.hypot(ns, es), "Resultante")]):
+        trazas = [_traza(xs, rs["prof"], "Sonda manual", "#ff7f0e", 1.5),
+                  _traza(xi, ri["prof"], "IPI", "#1f77b4", 2.5)]
+        cols[j].plotly_chart(fig_perfil(trazas, f"Acumulado — {nom}", "mm", zmax, simetrico=j < 2),
+                             key=f"cmp{j}")
+    c1, c2 = st.columns(2)
+    c1.metric("IPI — resultante en el tope", f"{np.hypot(ni[0], ei[0]):.2f} mm",
+              f"{_fmt(ri['t_base'])} → {_fmt(ri['t_act'])}", delta_color="off")
+    c2.metric("Sonda — resultante en el tope", f"{np.hypot(ns[0], es[0]):.2f} mm",
+              f"{_fmt(rs['t_base'])} → {_fmt(rs['t_act'])}", delta_color="off")
+    st.caption("No se espera que coincidan punto por punto: la sonda lee cada ~0.5 m y el IPI promedia "
+               "tramos largos. Sí deberían coincidir la tendencia, la dirección y la profundidad "
+               "donde se concentra el movimiento, si los periodos comparados son equivalentes.")
+
+
+METODOLOGIA = r"""
+### Cálculo del desplazamiento (común a IPI y sonda)
+
+1. **Incremental por tramo.** Para cada tramo *i* de longitud $L_i$:
+   $$\delta_i = (\sin\theta_{i,\text{actual}} - \sin\theta_{i,\text{base}})\cdot L_i$$
+2. **Acumulado (base fija en el fondo).** El desplazamiento en la parte superior del tramo *i* es la suma
+   del tramo y de todos los que están debajo:
+   $$D_i = \sum_{j \ge i} \delta_j \qquad D_{\text{fondo}} = 0$$
+   El perfil tiene un punto más que el número de tramos: el fondo, que es la referencia inmóvil.
+3. **Posición absoluta.** Igual que el acumulado, pero con $\sin\theta_\text{actual}$ en lugar de la
+   diferencia: representa la forma física del ademe.
+4. **Componentes Norte / Este** (B+ a 90° horario de A+, azimut $\alpha$ de A+):
+   $$N = A\cos\alpha - B\sin\alpha \qquad E = A\sin\alpha + B\cos\alpha$$
+5. **Velocidad.** Pendiente por mínimos cuadrados del acumulado de las lecturas dentro de la ventana
+   configurada, en mm/mes (1 mes = 30.44 días).
+
+### Cadena IPI (DT2485)
+- Cada nodo mide la inclinación de su tramo; la longitud de cada tramo se define en *Geometría*.
+- Control de calidad: se descartan lecturas fuera del rango configurado de |sin θ| y el código de
+  falla 0.999998. El filtro de picos (opcional) usa una mediana móvil de 5 lecturas por sensor.
+  Los huecos se interpolan **en el tiempo**, máximo 2 lecturas consecutivas.
+- Los sensores MEMS pueden presentar deriva de offset con el tiempo y la temperatura; esa deriva
+  aparece como movimiento acumulado. Compara con la temperatura en *Desplazamiento vs tiempo*.
+
+### Sonda manual RST
+- Lectura combinada por profundidad: $(A_0 - A_{180})/2$, que cancela el offset de la sonda.
+- **Checksum** $A_0 + A_{180}$: debe ser casi constante; sirve para detectar lecturas erróneas.
+- **Bias shift (opcional):** a cada lectura se le resta el cambio promedio de la zona estable
+  (profundidad ≥ la indicada). Solo es válido si esa zona realmente no se mueve.
+- No se aplica corrección por espiral (requiere un levantamiento con sensor de espiral).
+
+### Referencias
+- ASTM D6230, *Standard Test Method for Monitoring Ground Movement Using Probe-Type Inclinometers*
+  (procedimiento de la sonda; el mismo principio de cálculo se aplica a las cadenas IPI).
+- Dunnicliff, J., *Geotechnical Instrumentation for Monitoring Field Performance*, Wiley.
+
+### Umbrales de alerta
+Los umbrales del semáforo son **configurables** y deben corresponder a los definidos en el plan de
+auscultación de la presa o por el especialista geotécnico. Los valores por defecto (0.5 y 2.0 mm/mes)
+son solo de referencia.
+"""
+
+
+def main():
+    st.set_page_config(page_title="IncliAnalysis Suite", layout="wide")
+    st.title("📊 IncliAnalysis Suite — Inclinómetros IPI y sonda manual")
+    cfg = barra_lateral()
+
+    c = st.columns(4)
+    c[0].metric("Pozo", cfg["pozo"])
+    c[1].metric("UTM (E / N)", f"{cfg['este']:.1f} / {cfg['norte']:.1f}")
+    c[2].metric("Cota del brocal", f"{cfg['cota']:.2f} msnm")
+    c[3].metric("Fuente", cfg["modo"].split(" (")[0])
+    st.markdown("---")
+
+    cj_ipi = cargar_ipi(cfg) if cfg["archivo_ipi"] is not None else None
+    cj_son = cargar_sonda(cfg) if cfg["archivos_sonda"] else None
+
+    if cfg["modo"] == "Inclinómetro IPI (DT2485)":
+        if cj_ipi is None:
+            st.info("👈 Carga el CSV del DT2485 en la barra lateral.")
+        else:
+            vista_individual(cj_ipi, cfg["az_ipi"], cfg, "ipi", es_sonda=False)
+    elif cfg["modo"] == "Sonda manual RST":
+        if cj_son is None:
+            st.info("👈 Carga uno o varios CSV de la sonda (uno por fecha de lectura).")
+        else:
+            if len(cj_son["tiempos"]) < 2:
+                st.info("Con una sola lectura solo se puede ver la posición absoluta. "
+                        "Carga al menos dos fechas para calcular desplazamientos.")
+            vista_individual(cj_son, cfg["az_sonda"], cfg, "son", es_sonda=True)
+    else:
+        if cj_ipi is None or cj_son is None:
+            st.info("👈 Para comparar, carga el CSV del DT2485 y los CSV de la sonda del mismo pozo.")
+        else:
+            vista_comparacion(cj_ipi, cj_son, cfg)
+
+
+if __name__ == "__main__":
+    main()
