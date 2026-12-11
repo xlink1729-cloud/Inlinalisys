@@ -18,6 +18,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 DIAS_POR_MES = 30.4375
+# Cambiar este número cuando cambien los lectores: invalida la caché de Streamlit
+VERSION_LECTORES = 3
 CODIGOS_FALLA = (0.999998,)
 PALETA = ["#1f77b4", "#2ca02c", "#9467bd", "#8c564b", "#e377c2",
           "#7f7f7f", "#bcbd22", "#17becf", "#ff7f0e"]
@@ -836,18 +838,18 @@ def barra_lateral():
 
 
 @st.cache_data(show_spinner=False)
-def _leer_dt2485_cache(raw, dayfirst):
+def _leer_dt2485_cache(raw, dayfirst, version):
     return leer_dt2485(raw, dayfirst)
 
 
 @st.cache_data(show_spinner=False)
-def _leer_sonda_cache(raw, nombre, dayfirst, mapeo_json):
+def _leer_sonda_cache(raw, nombre, dayfirst, mapeo_json, version):
     return leer_sonda(raw, nombre, dayfirst, mapeo_json)
 
 
 def cargar_ipi(cfg):
     try:
-        d = _leer_dt2485_cache(cfg["archivo_ipi"].getvalue(), cfg["dayfirst"])
+        d = _leer_dt2485_cache(cfg["archivo_ipi"].getvalue(), cfg["dayfirst"], VERSION_LECTORES)
     except Exception as e:  # noqa: BLE001
         st.error(f"No se pudo leer el archivo del DT2485: {e}")
         return None
@@ -867,7 +869,7 @@ def cargar_ipi(cfg):
         f"**DT2485:** {N} nodos {'(uniaxial, solo eje A)' if d['uniaxial'] else '(biaxial)'} · "
         f"{len(tiempos)} lecturas del {_fmt(tiempos[0])} al {_fmt(tiempos[-1])}"
     )
-    if d["filas_reloj_malo"]:
+    if d.get("filas_reloj_malo", 0):
         st.warning(f"🕒 Se descartaron **{d['filas_reloj_malo']} lecturas con fecha posterior a la "
                    "descarga** (salto del reloj del datalogger). Conviene revisar la hora del DT2485.")
     total = int(malasA.sum() + malasB.sum() + picosA.sum() + picosB.sum())
@@ -948,7 +950,7 @@ def cargar_sonda(cfg):
     lecturas, pendientes = [], []
     for f in archivos:
         try:
-            lecturas.append(_leer_sonda_cache(f.getvalue(), f.name, cfg["dayfirst"], mapeo))
+            lecturas.append(_leer_sonda_cache(f.getvalue(), f.name, cfg["dayfirst"], mapeo, VERSION_LECTORES))
         except FaltaMapeo as e:
             pendientes.append((f.name, e.columnas))
         except Exception as e:  # noqa: BLE001
