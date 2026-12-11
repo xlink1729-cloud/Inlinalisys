@@ -445,6 +445,243 @@ def direccion(n, e):
     return (np.degrees(np.arctan2(e, n)) + 360) % 360
 
 
+def rumbo(grados):
+    nombres = ["Norte", "Noreste", "Este", "Sureste", "Sur", "Suroeste", "Oeste", "Noroeste"]
+    return nombres[int(((grados + 22.5) % 360) // 45)]
+
+
+def _ruido(tiempos, serie, t_fin, dias):
+    """Dispersión (desv. estándar) de la serie alrededor de su tendencia lineal en la ventana."""
+    t = np.asarray((tiempos - t_fin) / pd.Timedelta(days=1), dtype=float)
+    sel = (t <= 1e-9) & (t >= -dias) & np.isfinite(serie)
+    if sel.sum() < 10:
+        return None
+    x, y = t[sel], serie[sel]
+    p = np.polyfit(x, y, 1)
+    return float(np.std(y - np.polyval(p, x)))
+
+
+def interpretar(cj, r, vA, vB, cfg, az, es_sonda):
+    """Genera la interpretación en lenguaje claro. Devuelve nivel, titular, hallazgos y recomendaciones."""
+    prof, L = r["prof"], cj["L"]
+    resul = np.hypot(r["cumA"], r["cumB"])
+    k = int(np.argmax(resul))
+    n, e = rotar(r["cumA"], r["cumB"], az)
+    tiempos, t_fin = cj["tiempos"], r["t_fin"]
+    dias = (r["t_act"] - r["t_base"]) / pd.Timedelta(days=1)
+    hallazgos, recom = [], []
+
+    # --- 1. ¿El movimiento es mayor que la incertidumbre de la medición? ---
+    ruidoA = _ruido(tiempos, r["cumA_all"][:, 0], t_fin, max(cfg["ventana"], 30))
+    ruidoB = _ruido(tiempos, r["cumB_all"][:, 0], t_fin, max(cfg["ventana"], 30))
+    ruido = np.hypot(ruidoA or 0, ruidoB or 0) if ruidoA is not None else None
+    umbral = max(cfg["min_sig"], 3 * ruido) if ruido else cfg["min_sig"]
+    significativo = resul[k] >= umbral
+    txt_ruido = (f" La dispersión normal de las lecturas (ruido) es de ±{ruido:.2f} mm."
+                 if ruido else "")
+    if significativo:
+        hallazgos.append(
+            f"**Hay desplazamiento medible:** {resul[k]:.2f} mm a {prof[k]:.2f} m de profundidad "
+            f"entre {_fmt(r['t_base'])} y {_fmt(r['t_act'])} ({dias:.0f} días). "
+            f"Supera el mínimo significativo de {umbral:.2f} mm.{txt_ruido}")
+    else:
+        hallazgos.append(
+            f"**No hay desplazamiento significativo.** El máximo es {resul[k]:.2f} mm (a {prof[k]:.2f} m), "
+            f"menor que el mínimo significativo de {umbral:.2f} mm, así que está dentro de la "
+            f"precisión de la medición.{txt_ruido}")
+
+    # --- 2. ¿Dónde se concentra? (forma del perfil) ---
+    incR = np.hypot(r["incA"], r["incB"])
+    patron = "ninguno"
+    if significativo and incR.sum() > 0:
+        orden = np.argsort(incR)[::-1]
+        part2 = incR[orden[:2]].sum() / incR.sum()
+        sup = cj["tops"] < 3.0
+        part_sup = incR[sup].sum() / incR.sum()
+        if part2 >= 0.6 and incR[orden[0]] >= umbral / 2:
+            patron = "concentrado"
+            sel = np.sort(orden[:2]) if incR[orden[1]] >= 0.3 * incR[orden[0]] else orden[:1]
+            z1, z2 = cj["tops"][sel].min(), cj["bottoms"][sel].max()
+            hallazgos.append(
+                f"**El movimiento se concentra entre {z1:.2f} y {z2:.2f} m** ({part2 * 100:.0f} % del "
+                "movimiento en uno o dos tramos). Este patrón es típico de una **zona de cortante o "
+                "superficie de deslizamiento**: el terreno de arriba se desplaza sobre el de abajo.")
+            recom.append(f"Vigilar especialmente la profundidad {z1:.1f}–{z2:.1f} m y relacionarla con "
+                         "la estratigrafía del sondeo (contacto entre materiales, nivel freático).")
+        elif part_sup >= 0.6:
+            patron = "superficial"
+            hallazgos.append(
+                f"**El movimiento está en los primeros 3 m** ({part_sup * 100:.0f} % del total). Suele "
+                "deberse al brocal, a cambios de temperatura y humedad cerca de la superficie o a un "
+                "asentamiento local, más que a un deslizamiento profundo.")
+            recom.append("Revisar el estado del brocal y la protección del pozo.")
+        else:
+            patron = "distribuido"
+            hallazgos.append(
+                "**El movimiento está repartido a lo largo del pozo**, sin una profundidad dominante. "
+                "Indica una deformación gradual del terreno o una inclinación del conjunto, no un "
+                "plano de deslizamiento definido.")
+
+    # --- 3. ¿Hacia dónde? ---
+    if significativo:
+        d = direccion(n[k], e[k])
+        txt = f"**Dirección del movimiento:** hacia el {rumbo(d)} ({int(round(d)) % 360}°)"
+        if cfg.get("az_abajo") is not None:
+            dif = abs((d - cfg["az_abajo"] + 180) % 360 - 180)
+            if dif <= 45:
+                txt += ", es decir **hacia aguas abajo**"
+                recom.append("El movimiento va hacia aguas abajo: compararlo con niveles del embalse "
+                             "y piezometría para ver si responde a la carga de agua.")
+            elif dif >= 135:
+                txt += ", es decir **hacia aguas arriba**"
+            else:
+                txt += ", es decir **hacia una de las márgenes (lateral)**"
+        hallazgos.append(txt + ".")
+
+    # --- 4. ¿Qué tan rápido y se está acelerando? ---
+    nivel_vel = "sin dato"
+    vR_todos = np.hypot(vA, vB) if vA is not None else None
+    if vR_todos is not None and not np.isfinite(vR_todos[k]) and np.isfinite(vR_todos).any():
+        # El punto de máximo desplazamiento no tiene datos recientes completos: usar el de mayor velocidad
+        k = int(np.nanargmax(vR_todos))
+    if vR_todos is not None and np.isfinite(vR_todos[k]):
+        v_act = float(vR_todos[k])
+        vA0, _ = velocidad(tiempos, r["cumA_all"], t_fin - pd.Timedelta(days=cfg["ventana"]),
+                           cfg["ventana"])
+        vB0, _ = velocidad(tiempos, r["cumB_all"], t_fin - pd.Timedelta(days=cfg["ventana"]),
+                           cfg["ventana"])
+        v_ant = float(np.hypot(vA0[k], vB0[k])) if vA0 is not None and np.isfinite(vA0[k]) else None
+        if v_act < cfg["u_verde"]:
+            nivel_vel = "verde"
+        elif v_act <= cfg["u_rojo"]:
+            nivel_vel = "amarillo"
+        else:
+            nivel_vel = "rojo"
+        txt = (f"**Velocidad reciente:** {v_act:.2f} mm/mes a {prof[k]:.2f} m "
+               f"(últimos {cfg['ventana']} días) → semáforo **{nivel_vel.upper()}**")
+        if v_ant is not None:
+            if v_act > 1.5 * v_ant and v_act - v_ant > 0.5 * cfg["u_verde"]:
+                txt += f". **Se está acelerando**: en los {cfg['ventana']} días anteriores era {v_ant:.2f} mm/mes"
+                recom.append("Aumentar la frecuencia de lectura y avisar al especialista geotécnico: "
+                             "una aceleración es más importante que el valor acumulado.")
+            elif v_ant > 1.5 * v_act and v_ant - v_act > 0.5 * cfg["u_verde"]:
+                txt += f". Se está frenando (antes era {v_ant:.2f} mm/mes)"
+            else:
+                txt += f". Ritmo similar al periodo anterior ({v_ant:.2f} mm/mes)"
+        hallazgos.append(txt + ".")
+        if nivel_vel == "rojo":
+            recom.append("Velocidad en rojo: notificar de inmediato al especialista geotécnico.")
+        elif nivel_vel == "amarillo":
+            recom.append("Velocidad en amarillo: aumentar la frecuencia de revisión de los datos.")
+
+    # --- 5. ¿Es efecto de la temperatura? (solo IPI) ---
+    if cj.get("temp") is not None:
+        temp_media = _nanmean(cj["temp"], axis=1)
+        dfc = pd.DataFrame({"d": r["cumA_all"][:, 0], "t": temp_media}, index=tiempos)
+        dfc = dfc[dfc.index >= r["t_base"]].resample("D").mean().dropna()
+        if len(dfc) >= 20 and dfc["t"].std() > 0:
+            rc = dfc["d"].corr(dfc["t"])
+            if abs(rc) >= 0.7:
+                hallazgos.append(
+                    f"**Las lecturas siguen a la temperatura** (correlación {rc:+.2f}). Parte de la "
+                    "variación es efecto térmico sobre los sensores MEMS, no movimiento del terreno; "
+                    "las subidas y bajadas por temporada no deben interpretarse como deformación.")
+                recom.append("Comparar siempre lecturas de la misma época del año (o promedios largos) "
+                             "para separar el efecto térmico de una tendencia real.")
+
+    # --- 6. Confiabilidad de los datos ---
+    if r["faltantes"].any():
+        falt = [cj["etiquetas"][i] for i in np.where(r["faltantes"])[0]]
+        hallazgos.append(f"**Datos incompletos:** sin lectura en {', '.join(falt)}. El acumulado por "
+                         "encima de esos tramos puede estar subestimado.")
+    if not es_sonda and "qc" in cj:
+        malos = cj["qc"][cj["qc"]["% falla últimos 30 días"] >= 20]
+        if len(malos):
+            hallazgos.append("**Falla de comunicación** en los últimos 30 días: " +
+                             ", ".join(f"{a} ({b:.0f} %)" for a, b in
+                                       zip(malos["Nodo"], malos["% falla últimos 30 días"])) + ".")
+            recom.append("Revisar en campo cable, conectores, humedad en la caja y alimentación del "
+                         "DT2485; si un nodo deja de reportar se pierde el cálculo por encima de él.")
+    if es_sonda:
+        ia = int(np.argmin(np.abs(np.asarray((tiempos - t_fin) / pd.Timedelta(seconds=1)))))
+        cs = cj["CA"][ia]
+        v = cs[np.isfinite(cs)]
+        if v.size:
+            med = np.median(v)
+            mad = 1.4826 * np.median(np.abs(v - med))
+            frac = (np.abs(v - med) > max(4 * mad, 1e-9)).mean()
+            if frac > 0.1:
+                hallazgos.append(f"**Checksum irregular** en la última lectura ({frac * 100:.0f} % de "
+                                 "puntos atípicos): revisar la lectura antes de interpretarla.")
+                recom.append("Repetir la lectura de sonda si el checksum es irregular.")
+
+    span = (tiempos[-1] - tiempos[0]) / pd.Timedelta(days=1)
+    if span > 60 and (r["t_base"] - tiempos[0]) / pd.Timedelta(days=1) < 14:
+        hallazgos.append("**La lectura base es de los primeros días del registro.** Si coincide con la "
+                         "instalación, los sensores aún se estaban asentando y parte del desplazamiento "
+                         "calculado puede no ser real.")
+        recom.append("Elegir como base una lectura posterior al asentamiento (por ejemplo, 1 a 2 meses "
+                     "después de instalar) y volver a revisar la interpretación.")
+    if dias < 30:
+        recom.append("El periodo entre base y lectura actual es corto (menos de 30 días); "
+                     "las conclusiones de tendencia son preliminares.")
+
+    # --- Nivel general ---
+    if nivel_vel == "rojo" or any("acelerando" in h for h in hallazgos):
+        nivel, titular = "rojo", "Atención: movimiento activo"
+    elif significativo and (nivel_vel == "amarillo" or patron == "concentrado"):
+        nivel, titular = "amarillo", "Movimiento medible: requiere seguimiento"
+    elif significativo:
+        nivel, titular = "verde", "Movimiento pequeño y lento"
+    else:
+        nivel, titular = "verde", "Pozo estable: sin desplazamiento significativo"
+    if not recom:
+        recom.append("Continuar con la frecuencia de monitoreo actual.")
+    return {"nivel": nivel, "titular": titular, "hallazgos": hallazgos, "recom": recom}
+
+
+GUIA_DT2485 = """
+| Columna del archivo | Qué significa |
+|---|---|
+| **TIMESTAMP** | Fecha y hora de la lectura. |
+| **RECORD** | Número consecutivo del registro en el datalogger. |
+| **BATTERY** | Voltaje de la batería del DT2485 (V). |
+| **Axis A n** | Inclinación del tramo del nodo *n* en la dirección A, como **seno del ángulo** respecto a la vertical. 0.01 ≈ 0.57°. Multiplicado por la longitud del tramo da la desviación en mm. |
+| **Axis B n** | Igual que A, en la dirección perpendicular (B). |
+| **Temp n** | Temperatura interna del sensor *n* (°C). Sirve para identificar efecto térmico. |
+| **0.999998** | Código de falla: el logger no recibió respuesta del sensor en esa lectura. La temperatura aparece como 0.00. |
+| Filas del encabezado (Model, Serial Number, Current Time…) | Datos del datalogger: modelo, serie, intervalo de lectura y hora al descargar. |
+| Filas Serial / MB Addr / TR / SR / Null / Retry… | Número de serie, dirección Modbus de cada sensor y estadísticas de comunicación del logger (ver manual de RST). |
+| Columnas repetidas al final ("108256 (1)"…) | Copia de las lecturas identificada por número de serie del sensor; la app no las usa. |
+
+**Importante:** el valor de *Axis A* por sí solo no indica movimiento; indica la inclinación del tubo.
+El movimiento es el **cambio** de esa inclinación respecto a la lectura base, sumado desde el fondo.
+"""
+
+GUIA_GRAFICAS = """
+- **Acumulado:** cuánto se ha movido el tubo en cada profundidad respecto a la lectura base. El fondo
+  es fijo (0 mm). Si la curva se separa del cero a partir de cierta profundidad, ahí empieza el movimiento.
+  Una curva recta y pegada al cero indica un pozo estable.
+- **Incremental:** cuánto se movió cada tramo por separado. Un pico marca la profundidad donde se
+  concentra el movimiento (posible zona de cortante).
+- **Absoluto:** la forma física del tubo (su inclinación de instalación). No es movimiento.
+- **Desplazamiento vs tiempo:** cómo ha evolucionado el movimiento en una profundidad. Una línea
+  horizontal es estable; una que sube cada vez más rápido indica aceleración.
+- **Velocidad:** el ritmo reciente del movimiento (mm/mes); es lo que define el semáforo.
+- **Vista en planta:** hacia qué dirección geográfica se mueve el pozo.
+"""
+
+GUIA_SONDA = """
+| Dato | Qué significa |
+|---|---|
+| **Depth / Profundidad** | Profundidad a la que se tomó la lectura (normalmente cada 0.5 m). |
+| **A0 / A180** | Lecturas del eje A con la sonda orientada a la ranura A0 y luego girada 180°. |
+| **B0 / B180** | Lo mismo para el eje B (perpendicular). |
+| **(A0 − A180)/2** | Inclinación real del tramo; al combinar las dos pasadas se cancela el error propio de la sonda. |
+| **Checksum (A0 + A180)** | Debe ser casi constante en todo el pozo. Si salta, esa lectura tiene un error. |
+"""
+
+
 # =========================================================
 # GRÁFICAS
 # =========================================================
@@ -581,6 +818,14 @@ def barra_lateral():
     cfg["u_verde"] = c1.number_input("Verde < (mm/mes)", value=0.5, min_value=0.0)
     cfg["u_rojo"] = c2.number_input("Rojo > (mm/mes)", value=2.0, min_value=0.0)
     sb.caption("Ajusta los umbrales a los del plan de auscultación de la presa.")
+    cfg["min_sig"] = sb.number_input(
+        "Movimiento mínimo significativo (mm)", value=2.0, min_value=0.1, step=0.5,
+        help="Por debajo de este valor se considera dentro de la precisión del sistema. "
+             "La app usa este valor o 3 veces el ruido observado, el que sea mayor.")
+    usar_abajo = sb.checkbox("Indicar dirección aguas abajo", value=False)
+    _def("f_az_abajo", 0.0)
+    az_abajo = sb.number_input("Azimut aguas abajo (°)", key="f_az_abajo", disabled=not usar_abajo)
+    cfg["az_abajo"] = az_abajo if usar_abajo else None
 
     ficha = {k[2:]: v for k, v in st.session_state.items() if k.startswith("f_")}
     if "L_actual" in st.session_state:
@@ -828,9 +1073,30 @@ def vista_individual(cj, az, cfg, key, es_sonda):
     vA, nv = velocidad(tiempos, r["cumA_all"], r["t_fin"], cfg["ventana"])
     vB, _ = velocidad(tiempos, r["cumB_all"], r["t_fin"], cfg["ventana"])
 
-    tabs = st.tabs(["📊 Acumulado", "📉 Incremental", "📐 Absoluto", "⏱️ Desplazamiento vs tiempo",
-                    "🚀 Velocidad", "🧭 Vista en planta", "🔎 Calidad de datos",
-                    "📋 Tabla y exportación", "📖 Metodología"])
+    tabs_todas = st.tabs(["🧠 Interpretación", "📊 Acumulado", "📉 Incremental", "📐 Absoluto",
+                          "⏱️ Desplazamiento vs tiempo", "🚀 Velocidad", "🧭 Vista en planta",
+                          "🔎 Calidad de datos", "📋 Tabla y exportación", "📖 Metodología"])
+    tab_interp, tabs = tabs_todas[0], tabs_todas[1:]
+
+    # ---------- 0. Interpretación ----------
+    interp = interpretar(cj, r, vA, vB, cfg, az, es_sonda)
+    with tab_interp:
+        caja = {"verde": st.success, "amarillo": st.warning, "rojo": st.error}[interp["nivel"]]
+        icono = {"verde": "🟢", "amarillo": "🟡", "rojo": "🔴"}[interp["nivel"]]
+        caja(f"### {icono} {interp['titular']}")
+        st.markdown("#### ¿Qué nos dicen los datos?")
+        for h in interp["hallazgos"]:
+            st.markdown(f"- {h}")
+        st.markdown("#### ¿Qué hacer?")
+        for rc in interp["recom"]:
+            st.markdown(f"- {rc}")
+        st.caption("Interpretación automática basada en reglas y en los parámetros de la barra lateral. "
+                   "Es un apoyo para revisar los datos; la decisión final corresponde al especialista "
+                   "geotécnico, considerando la geología, el nivel del embalse y los demás instrumentos.")
+        with st.expander("📘 ¿Qué significa cada dato del archivo?"):
+            st.markdown(GUIA_SONDA if es_sonda else GUIA_DT2485)
+        with st.expander("📘 ¿Cómo se leen las gráficas?"):
+            st.markdown(GUIA_GRAFICAS)
 
     # ---------- 1. Acumulado ----------
     with tabs[0]:
@@ -1064,6 +1330,11 @@ def vista_individual(cj, az, cfg, key, es_sonda):
                     "Valor": [cfg["pozo"], cj["fuente"], cfg["este"], cfg["norte"], cfg["cota"],
                               az, txt_b, txt_a],
                 }).to_excel(xw, sheet_name="Ficha", index=False)
+                limpio = lambda s: s.replace("**", "")
+                pd.DataFrame({
+                    "Interpretación": [interp["titular"]] + [limpio(h) for h in interp["hallazgos"]]
+                    + ["Recomendaciones:"] + [limpio(x) for x in interp["recom"]],
+                }).to_excel(xw, sheet_name="Interpretación", index=False)
                 perfil.to_excel(xw, sheet_name="Perfil", index=False)
                 tramos.to_excel(xw, sheet_name="Tramos", index=False)
             c2.download_button("⬇️ Reporte (Excel)", buf.getvalue(), file_name=f"reporte_{nombre}.xlsx",
