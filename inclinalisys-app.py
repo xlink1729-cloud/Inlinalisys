@@ -759,7 +759,10 @@ def barra_lateral():
     cfg["pozo"] = sb.text_input("Identificador del pozo", key="f_pozo")
     cfg["este"] = sb.number_input("Coordenada Este (X / UTM)", format="%.2f", key="f_este")
     cfg["norte"] = sb.number_input("Coordenada Norte (Y / UTM)", format="%.2f", key="f_norte")
-    cfg["cota"] = sb.number_input("Cota del brocal Z (msnm)", format="%.2f", key="f_cota")
+    cfg["cota"] = sb.number_input(
+        "Cota del nivel de referencia de las profundidades (msnm)", format="%.3f", key="f_cota",
+        help="Cota desde la que se miden las profundidades (p. ej. el nivel de terreno N.P. de la "
+             "ficha de instalación). La cota de cada punto = esta cota − profundidad.")
 
     cfg["dayfirst"] = sb.checkbox("Fechas en formato día/mes/año", value=False)
 
@@ -773,8 +776,10 @@ def barra_lateral():
         cfg["az_ipi"] = sb.number_input("Azimut del eje A+ (°)", key="f_az_ipi")
         cfg["prof_ipi"] = sb.number_input("Longitud total de la cadena (m)", format="%.2f",
                                           min_value=0.1, key="f_prof_ipi")
-        cfg["offset_ipi"] = sb.number_input("Prof. del tope del nodo superior (m)", format="%.2f",
-                                            min_value=0.0, key="f_offset_ipi")
+        cfg["offset_ipi"] = sb.number_input(
+            "Prof. del tope del nodo superior (m)", format="%.2f", min_value=-5.0, key="f_offset_ipi",
+            help="Negativo si el tope de la cadena queda por encima del nivel de referencia "
+                 "(dentro del brocal).")
         cfg["nodo1"] = sb.radio("El nodo 1 está en:", ["Superficie (arriba)", "Fondo (abajo)"],
                                 key="f_nodo1")
         cfg["umbral"] = sb.number_input("Rango válido |sin θ| ≤", value=0.3, min_value=0.01,
@@ -824,9 +829,12 @@ def barra_lateral():
         "Movimiento mínimo significativo (mm)", value=2.0, min_value=0.1, step=0.5,
         help="Por debajo de este valor se considera dentro de la precisión del sistema. "
              "La app usa este valor o 3 veces el ruido observado, el que sea mayor.")
-    usar_abajo = sb.checkbox("Indicar dirección aguas abajo", value=False)
+    _def("f_usar_abajo", False)
+    usar_abajo = sb.checkbox("Indicar dirección del movimiento esperado / aguas abajo",
+                             key="f_usar_abajo")
     _def("f_az_abajo", 0.0)
-    az_abajo = sb.number_input("Azimut aguas abajo (°)", key="f_az_abajo", disabled=not usar_abajo)
+    az_abajo = sb.number_input("Azimut del movimiento esperado (°)", key="f_az_abajo",
+                               disabled=not usar_abajo)
     cfg["az_abajo"] = az_abajo if usar_abajo else None
 
     ficha = {k[2:]: v for k, v in st.session_state.items() if k.startswith("f_")}
@@ -1431,7 +1439,7 @@ def main():
     c = st.columns(4)
     c[0].metric("Pozo", cfg["pozo"])
     c[1].metric("UTM (E / N)", f"{cfg['este']:.1f} / {cfg['norte']:.1f}")
-    c[2].metric("Cota del brocal", f"{cfg['cota']:.2f} msnm")
+    c[2].metric("Cota de referencia", f"{cfg['cota']:.3f} msnm")
     c[3].metric("Fuente", cfg["modo"].split(" (")[0])
     st.markdown("---")
 
