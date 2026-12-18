@@ -19,7 +19,7 @@ import streamlit as st
 
 DIAS_POR_MES = 30.4375
 # Cambiar este número cuando cambien los lectores: invalida la caché de Streamlit
-VERSION_LECTORES = 3
+VERSION_LECTORES = 4
 CODIGOS_FALLA = (0.999998,)
 PALETA = ["#1f77b4", "#2ca02c", "#9467bd", "#8c564b", "#e377c2",
           "#7f7f7f", "#bcbd22", "#17becf", "#ff7f0e"]
@@ -100,6 +100,7 @@ def _nanmean(a, axis=0):
 # =========================================================
 # LECTOR 1: DATALOGGER RST DT2485 (CADENAS IPI)
 # =========================================================
+ETIQUETAS_INFO = ("Serial", "MB Addr", "TR", "SR", "Null", "Decode", "Retry#", "RetryValid")
 RE_EJE = re.compile(r"(?:axis|eje)\s*[_\-]?\s*([ab])\s*[_\-]?\s*(\d+)", re.I)
 RE_TEMP = re.compile(r"(?:temp\w*|therm\w*)\s*[_\-]?\s*(\d+)", re.I)
 
@@ -111,7 +112,8 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
         raise ValueError(
             "No se encontraron columnas tipo 'Axis A 1', 'Axis B 1'… en el archivo del DT2485."
         )
-    df = _leer_tabla(lineas, idx, _separador(lineas[idx]))
+    sep = _separador(lineas[idx])
+    df = _leer_tabla(lineas, idx, sep)
 
     col_t = next((c for c in df.columns if re.search(r"time|fecha|date", c, re.I)), None)
     if col_t is None:
@@ -146,6 +148,16 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
 
     nodos = sorted(ejes_a)
 
+    # Filas de información de cada sensor bajo el encabezado (Serial, MB Addr, TR, SR, Null...)
+    columnas = list(df.columns)
+    pos = [columnas.index(ejes_a[n]) for n in nodos]
+    info = {}
+    for l in lineas[idx + 1: idx + 40]:
+        tk = _tokens(l, sep)
+        if tk and tk[0] in ETIQUETAS_INFO:
+            info[tk[0]] = [tk[p] if p < len(tk) else "" for p in pos]
+    col_bat = next((c for c in df.columns if re.search(r"batt", c, re.I)), None)
+
     def matriz(mapa):
         cols = []
         for n in nodos:
@@ -173,6 +185,9 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
         "uniaxial": uniaxial,
         "filas_sin_fecha": int((~validas).sum()),
         "filas_reloj_malo": int(reloj_malo.sum()),
+        "info_sensores": pd.DataFrame(info, index=nodos) if info else None,
+        "bateria": (pd.to_numeric(df[col_bat], errors="coerce").to_numpy(float)
+                    if col_bat else None),
     }
 
 
@@ -746,10 +761,11 @@ def barra_lateral():
 
     cfg["modo"] = sb.radio(
         "Fuente de datos",
-        ["Inclinómetro IPI (DT2485)", "Sonda manual RST", "Comparación IPI vs sonda"],
+        ["Inclinómetro IPI (DT2485)", "Sonda manual RST", "Comparación IPI vs sonda",
+         "Diagnóstico de sensores (DT2485)"],
     )
     usa_ipi = cfg["modo"] != "Sonda manual RST"
-    usa_sonda = cfg["modo"] != "Inclinómetro IPI (DT2485)"
+    usa_sonda = cfg["modo"] in ("Sonda manual RST", "Comparación IPI vs sonda")
 
     sb.header("📍 Ficha técnica")
     _def("f_pozo", "PROYECTO")
@@ -1431,6 +1447,215 @@ son solo de referencia.
 """
 
 
+# =========================================================
+# DIAGNÓSTICO DE SENSORES (ESTADO DE CADA NODO DEL DT2485)
+# =========================================================
+def diagnosticar(d, dias_recientes=7):
+    """Revisa la salud de cada sensor a partir del historial del DT2485.
+    Devuelve una tabla por nodo y un resumen general."""
+    t, A, B, T = d["tiempos"], d["A"], d["B"], d["temp"]
+    N = len(d["nodos"])
+    falla = np.zeros_like(A, dtype=bool)
+    for cod in CODIGOS_FALLA:
+        falla |= np.isclose(np.abs(A), cod, atol=5e-7) | np.isclose(np.abs(B), cod, atol=5e-7)
+    falla |= ~np.isfinite(A)
+    fin = t[-1]
+    rec = t >= fin - pd.Timedelta(days=dias_recientes)
+    rec30 = t >= fin - pd.Timedelta(days=30)
+    otros_fallan = falla.mean(axis=1)
+
+    filas, ruidos = [], []
+    for i in range(N):
+        f = falla[:, i]
+        ok = ~f
+        s = pd.Series(A[ok, i], index=t[ok])
+        # Ruido: dispersión de la diferencia entre lecturas consecutivas (último mes)
+        ult = s[s.index >= fin - pd.Timedelta(days=30)]
+        ruidos.append(float(ult.diff().std()) if len(ult) > 10 else np.nan)
+    ruido_ref = np.nanmedian(ruidos)
+
+    for i, n in enumerate(d["nodos"]):
+        f = falla[:, i]
+        ok = ~f
+        s = pd.Series(A[ok, i], index=t[ok])
+        ult_ok = t[ok].max() if ok.any() else pd.NaT
+        horas_sin = (fin - ult_ok) / pd.Timedelta(hours=1) if pd.notna(ult_ok) else np.inf
+        # ¿Falla solo este sensor o falla junto con los demás?
+        propias = (f & (otros_fallan < 0.5)).sum() / max(f.sum(), 1) * 100
+        # Picos: lecturas que se salen mucho de la mediana móvil
+        med = s.rolling(25, center=True, min_periods=5).median()
+        res = (s - med).abs()
+        mad = res.median() if len(res) else 0
+        picos = int((res > max(20 * 1.4826 * (mad or 0), 0.001)).sum())
+        # Lectura congelada: el mismo valor exacto repetido muchas veces seguidas
+        rep = (s.diff() == 0).astype(int)
+        congelado = int(rep.groupby((rep != rep.shift()).cumsum()).sum().max()) if len(rep) else 0
+        temp = T[ok, i] if T is not None else np.array([])
+        temp = temp[np.isfinite(temp)]
+        tmin, tmax = (float(temp.min()), float(temp.max())) if temp.size else (np.nan, np.nan)
+        pct_rec, pct30 = f[rec].mean() * 100, f[rec30].mean() * 100
+        ruido_rel = ruidos[i] / ruido_ref if ruido_ref and np.isfinite(ruidos[i]) else np.nan
+
+        motivos = []
+        if horas_sin >= 48 or pct_rec >= 80:
+            estado = "🔴 Sin comunicación / dañado"
+            motivos.append(f"no reporta desde {_fmt(ult_ok)}" if horas_sin >= 48
+                           else f"{pct_rec:.0f} % de lecturas fallidas en {dias_recientes} días")
+        else:
+            estado = "🟢 OK"
+        if pct_rec >= 20 and estado.startswith("🟢"):
+            estado = "🟡 Revisar"
+            motivos.append(f"{pct_rec:.0f} % de fallas en {dias_recientes} días")
+        if picos >= 5:
+            estado = estado if estado.startswith("🔴") else "🟡 Revisar"
+            motivos.append(f"{picos} lecturas erráticas (picos)")
+        if np.isfinite(ruido_rel) and ruido_rel >= 3:
+            estado = estado if estado.startswith("🔴") else "🟡 Revisar"
+            motivos.append(f"ruido {ruido_rel:.1f} veces mayor que el típico de la cadena")
+        if congelado >= 48:
+            estado = estado if estado.startswith("🔴") else "🟡 Revisar"
+            motivos.append(f"lectura congelada ({congelado} lecturas iguales seguidas)")
+        if np.isfinite(tmin) and (tmin < -10 or tmax > 60):
+            estado = estado if estado.startswith("🔴") else "🟡 Revisar"
+            motivos.append(f"temperatura fuera de rango ({tmin:.1f} a {tmax:.1f} °C)")
+        if f.any() and pct_rec >= 20:
+            motivos.append("fallas propias del sensor" if propias >= 40
+                           else "las fallas coinciden con las de otros nodos (causa común)")
+
+        filas.append({
+            "Nodo": n,
+            "Serie": d["info_sensores"].loc[n, "Serial"] if d.get("info_sensores") is not None
+            and "Serial" in d["info_sensores"] else "",
+            "Estado": estado,
+            "Diagnóstico": "; ".join(motivos) if motivos else "Sin anomalías",
+            f"% falla {dias_recientes} días": round(pct_rec, 1),
+            "% falla 30 días": round(pct30, 1),
+            "% falla total": round(f.mean() * 100, 1),
+            "Última lectura válida": _fmt(ult_ok) if pd.notna(ult_ok) else "Nunca",
+            "% fallas propias": round(propias, 0),
+            "Picos": picos,
+            "Ruido relativo": round(ruido_rel, 2) if np.isfinite(ruido_rel) else None,
+            "Máx. lecturas congeladas": congelado,
+            "Temp. mín (°C)": round(tmin, 1) if np.isfinite(tmin) else None,
+            "Temp. máx (°C)": round(tmax, 1) if np.isfinite(tmax) else None,
+        })
+    tabla = pd.DataFrame(filas)
+
+    cnt = falla.sum(axis=1)
+    todos = int((cnt == N).sum())
+    resumen = {
+        "lecturas": len(t), "inicio": t[0], "fin": fin,
+        "con_falla": int((cnt > 0).sum()), "todos_fallan": todos,
+        "todos_fallan_rec": int((cnt[rec] == N).sum()), "lecturas_rec": int(rec.sum()),
+        "falla": falla,
+    }
+    return tabla, resumen
+
+
+def vista_diagnostico(d, cfg):
+    st.subheader("🩺 Diagnóstico de sensores")
+    dias = st.select_slider("Periodo reciente a evaluar", options=[1, 3, 7, 15, 30], value=7,
+                            format_func=lambda x: f"{x} días")
+    tabla, res = diagnosticar(d, dias)
+    N = len(tabla)
+    rojos = tabla[tabla["Estado"].str.startswith("🔴")]
+    amarillos = tabla[tabla["Estado"].str.startswith("🟡")]
+
+    st.caption(f"Archivo del {_fmt(res['inicio'])} al {_fmt(res['fin'])} · {res['lecturas']} registros. "
+               f"El diagnóstico se basa en los últimos {dias} días del archivo, no en la fecha de hoy.")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("🔴 Sin comunicación / dañados", len(rojos))
+    c2.metric("🟡 Revisar", len(amarillos))
+    c3.metric("🟢 OK", N - len(rojos) - len(amarillos))
+
+    # --- Conclusión en palabras ---
+    st.markdown("#### ¿Qué está pasando?")
+    if len(rojos):
+        st.error("**Sensores sin comunicación o dañados:** " + ", ".join(
+            f"Nodo {r.Nodo} (serie {r.Serie}): {r.Diagnóstico}" for r in rojos.itertuples()))
+    if len(amarillos):
+        st.warning("**Sensores a revisar:** " + ", ".join(
+            f"Nodo {r.Nodo}: {r.Diagnóstico}" for r in amarillos.itertuples()))
+    if not len(rojos) and not len(amarillos):
+        st.success("Todos los sensores reportan con normalidad en el periodo evaluado.")
+    frac_todos = res["todos_fallan_rec"] / max(res["lecturas_rec"], 1) * 100
+    if frac_todos >= 5:
+        st.warning(f"En el {frac_todos:.0f} % de las lecturas recientes **fallaron los {N} sensores al "
+                   "mismo tiempo**. Cuando todos fallan juntos, la causa suele ser común (alimentación, "
+                   "datalogger, cable principal o conector en el brocal), no los sensores.")
+    if d.get("filas_reloj_malo"):
+        st.warning(f"🕒 El reloj del datalogger registró {d['filas_reloj_malo']} lecturas con fecha "
+                   "imposible (posterior a la descarga). Revisar y sincronizar la hora del DT2485.")
+
+    st.markdown("#### Estado por sensor")
+    st.dataframe(tabla, hide_index=True)
+
+    # --- Mapa de fallas: nodos × días ---
+    falla_dia = pd.DataFrame(res["falla"], index=d["tiempos"],
+                             columns=[f"Nodo {n}" for n in d["nodos"]]).resample("D").mean() * 100
+    fig = go.Figure(go.Heatmap(
+        z=falla_dia.T.to_numpy(), x=falla_dia.index, y=falla_dia.columns,
+        colorscale=[[0, "#2ca02c"], [0.2, "#ffdd57"], [0.6, "#ff7f0e"], [1, "#d62728"]],
+        zmin=0, zmax=100, colorbar=dict(title="% falla"),
+        hovertemplate="%{y}<br>%{x|%Y-%m-%d}<br>%{z:.0f} % de lecturas fallidas<extra></extra>"))
+    fig.update_yaxes(autorange="reversed")
+    fig.update_layout(title="Mapa de fallas por día (verde = reporta bien, rojo = no responde)",
+                      template="plotly_white", height=420)
+    st.plotly_chart(fig, key="diag_mapa")
+    st.caption("Una franja horizontal roja = un sensor que dejó de responder. "
+               "Una franja vertical roja = todos fallan el mismo día (causa común).")
+
+    # --- Batería ---
+    if d.get("bateria") is not None and np.isfinite(d["bateria"]).any():
+        bat = pd.Series(d["bateria"], index=d["tiempos"]).resample("D").min()
+        figb = go.Figure(_traza(bat.index, bat.to_numpy(), "Batería (mín. diario)", "#1f77b4"))
+        figb.update_layout(title="Voltaje de batería del DT2485", yaxis_title="V",
+                           template="plotly_white", height=300)
+        st.plotly_chart(figb, key="diag_bat")
+        st.caption("Las baterías de litio mantienen un voltaje casi constante hasta que se agotan: un "
+                   "voltaje estable no garantiza que les quede carga; una caída brusca indica cambio urgente.")
+
+    # --- Serie de un sensor ---
+    jn = st.selectbox("Ver lecturas crudas del sensor", list(range(N)),
+                      format_func=lambda i: f"Nodo {d['nodos'][i]} — {tabla['Estado'][i]}", key="diag_nodo")
+    ok = ~res["falla"][:, jn]
+    figs = go.Figure([_traza(d["tiempos"][ok], d["A"][ok, jn], "sin θ A", "#1f77b4", 1, modo="lines")])
+    if not d["uniaxial"]:
+        figs.add_trace(_traza(d["tiempos"][ok], d["B"][ok, jn], "sin θ B", "#2ca02c", 1, modo="lines"))
+    fallas_t = d["tiempos"][~ok]
+    if len(fallas_t):
+        figs.add_trace(go.Scatter(x=fallas_t, y=np.full(len(fallas_t), np.nanmedian(d["A"][ok, jn])
+                                                          if ok.any() else 0),
+                                  mode="markers", name="Lectura fallida",
+                                  marker=dict(color=COLOR_ACTUAL, symbol="x", size=5)))
+    figs.update_layout(title=f"Nodo {d['nodos'][jn]}: lecturas válidas y fallidas",
+                       yaxis_title="sin θ", template="plotly_white", height=380)
+    st.plotly_chart(figs, key="diag_serie")
+
+    if d.get("info_sensores") is not None:
+        with st.expander("📟 Datos de comunicación del datalogger (encabezado del archivo)"):
+            st.dataframe(d["info_sensores"].rename_axis("Nodo").reset_index())
+            st.caption("Número de serie, dirección Modbus y contadores de comunicación que el DT2485 "
+                       "guarda en el encabezado. Para el significado exacto de cada contador consulta "
+                       "el manual del DT2485.")
+
+    with st.expander("📘 Criterios del diagnóstico"):
+        st.markdown(f"""
+- **🔴 Sin comunicación / dañado:** no ha dado una lectura válida en las últimas 48 h del archivo, o
+  falló el 80 % o más de las lecturas de los últimos {dias} días.
+- **🟡 Revisar:** 20 % o más de fallas recientes, 5 o más lecturas erráticas (picos), ruido 3 veces mayor
+  que el típico de la cadena, la misma lectura repetida 48 veces o más (sensor congelado), o temperatura
+  fuera de −10 a 60 °C.
+- **Fallas propias vs. causa común:** si el sensor falla mientras los demás sí responden, el problema
+  está en ese sensor o su conexión; si falla junto con todos, apunta a alimentación, datalogger o cable.
+- Un sensor cerca de la superficie puede tener más ruido por los cambios de temperatura del día;
+  compáralo con su temperatura antes de darlo por dañado.
+""")
+    c1, c2 = st.columns(2)
+    c1.download_button("⬇️ Diagnóstico (CSV)", tabla.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"diagnostico_{cfg['pozo']}_{res['fin']:%Y%m%d}.csv", mime="text/csv")
+
+
 def main():
     st.set_page_config(page_title="IncliAnalysis Suite", layout="wide")
     st.title("📊 IncliAnalysis Suite — Inclinómetros IPI y sonda manual")
@@ -1442,6 +1667,18 @@ def main():
     c[2].metric("Cota de referencia", f"{cfg['cota']:.3f} msnm")
     c[3].metric("Fuente", cfg["modo"].split(" (")[0])
     st.markdown("---")
+
+    if cfg["modo"] == "Diagnóstico de sensores (DT2485)":
+        if cfg["archivo_ipi"] is None:
+            st.info("👈 Carga el CSV del DT2485 para revisar el estado de cada sensor.")
+            return
+        try:
+            d = _leer_dt2485_cache(cfg["archivo_ipi"].getvalue(), cfg["dayfirst"], VERSION_LECTORES)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo leer el archivo del DT2485: {e}")
+            return
+        vista_diagnostico(d, cfg)
+        return
 
     cj_ipi = cargar_ipi(cfg) if cfg["archivo_ipi"] is not None else None
     cj_son = cargar_sonda(cfg) if cfg["archivos_sonda"] else None
