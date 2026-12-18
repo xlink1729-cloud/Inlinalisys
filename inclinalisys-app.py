@@ -2043,9 +2043,21 @@ def vista_diagnostico(d, cfg):
     if d.get("info_sensores") is not None:
         with st.expander("📟 Datos de comunicación del datalogger (encabezado del archivo)"):
             st.dataframe(d["info_sensores"].rename_axis("Nodo").reset_index())
-            st.caption("Número de serie, dirección Modbus y contadores de comunicación que el DT2485 "
-                       "guarda en el encabezado. Para el significado exacto de cada contador consulta "
-                       "el manual del DT2485.")
+            st.markdown("""
+| Fila | Qué es | ¿Se puede interpretar? |
+|---|---|---|
+| **Serial** | Número de serie de cada sensor IPI. | ✅ Sí: identifica físicamente al sensor (compáralo con la ficha de instalación). |
+| **MB Addr** | Dirección Modbus del sensor en el cable (1 = el primero que consulta el datalogger). | ✅ Sí: define el orden de los nodos en el archivo. |
+| **TR / SR** | El manual de RST los nombra como los dos comandos que el datalogger envía a cada sensor y el número de intentos de cada uno. | ⚠️ Parcial: el manual no explica los valores de estas filas. |
+| **Null, Decode, Retry#, RetryValid** | Contadores internos de comunicación (por su nombre: respuestas vacías, respuestas que no se pudieron decodificar, reintentos y reintentos exitosos). | ❌ No documentados por RST. |
+| **254** | Valor que aparece en muchas celdas; probablemente significa "sin dato" o un valor tope. | ❌ No documentado. |
+""")
+            st.caption("Al comparar estos contadores con las fallas reales de cada sensor no se encontró una "
+                       "relación confiable (por ejemplo, alternan entre nodos pares e impares sin importar si "
+                       "el sensor falla). Por eso la app **no los usa para el diagnóstico**: el diagnóstico se "
+                       "basa en las lecturas reales del archivo. Para confirmar un sensor en campo usa la "
+                       "función *Verify Nodes* del DT Logger Host o el IPI Utility Software, y si necesitas "
+                       "el significado exacto de estas filas, solicítalo al soporte técnico de RST.")
 
     with st.expander("📘 Criterios del diagnóstico"):
         st.markdown(f"""
@@ -2112,7 +2124,6 @@ def main():
             st.info("👈 Para comparar, carga el CSV del DT2485 y los CSV de la sonda del mismo pozo.")
         else:
             vista_comparacion(cj_ipi, cj_son, cfg)
-
 
 if __name__ == "__main__":
     main()
