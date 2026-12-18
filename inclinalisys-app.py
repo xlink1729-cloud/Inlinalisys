@@ -1859,12 +1859,16 @@ def posibles_causas(d, tabla, res):
             ev.append("Hay sensores que siguen respondiendo debajo de los que fallan, así que no es un "
                       "corte del cable: el problema está en esos sensores o en sus conectores.")
             if len(idx_m) >= 2 and len(sup) >= len(idx_m) * 0.6:
-                ev.append("La mayoría de los sensores dañados está en la mitad superior del pozo: revisar si "
-                          "entra agua o humedad por la parte superior (brocal, tapa, cable).")
+                ev.append("La mayoría de los sensores dañados está en la mitad superior del pozo. Los IPI "
+                          "están hechos para trabajar sumergidos, así que más que el agua en sí, revisar "
+                          "conectores mal acoplados o con el sello dañado (p. ej. tras manipular la cadena) "
+                          "y la conexión en el brocal.")
             agregar("sensores", "Sensores dañados o con conector defectuoso", "Alta", ev, [
                 "Revisar con el DT Host la respuesta individual de cada sensor señalado.",
-                "Inspeccionar los conectores de esos sensores (humedad, corrosión, pines).",
-                "Revisar el sellado del brocal y la tapa del pozo (entrada de agua).",
+                "Inspeccionar los conectores de esos sensores: que estén bien acoplados y asegurados, "
+                "sellos (o-rings) limpios y sin daño, pines sin corrosión.",
+                "Revisar la conexión del cable de señal en el brocal y el gabinete del datalogger, que no "
+                "están hechos para quedar bajo agua.",
                 "Solicitar a RST la revisión o reemplazo de los sensores que no respondan."])
 
     # ---------- 8. Sensores individuales con comportamiento anómalo ----------
