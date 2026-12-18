@@ -19,7 +19,7 @@ import streamlit as st
 
 DIAS_POR_MES = 30.4375
 # Cambiar este número cuando cambien los lectores: invalida la caché de Streamlit
-VERSION_LECTORES = 4
+VERSION_LECTORES = 6
 CODIGOS_FALLA = (0.999998,)
 PALETA = ["#1f77b4", "#2ca02c", "#9467bd", "#8c564b", "#e377c2",
           "#7f7f7f", "#bcbd22", "#17becf", "#ff7f0e"]
@@ -129,6 +129,30 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
         if m:
             temps[int(m.group(1))] = c
 
+    # Datos generales del datalogger (encabezado)
+    logger = {}
+    for l in lineas[:idx]:
+        tk = [x for x in _tokens(l, ",") if x != ""]
+        if not tk:
+            continue
+        if tk[0] == "Serial Number" and len(tk) > 1:
+            logger["serie"] = tk[1]
+        elif tk[0] == "Current Interval" and len(tk) > 1:
+            try:
+                h, m, sg = (int(x) for x in tk[1].split(":"))
+                logger["intervalo_min"] = h * 60 + m + sg / 60
+            except ValueError:
+                pass
+        elif tk[0] == "Start Time" and len(tk) > 2:
+            logger["inicio"] = pd.to_datetime(f"{tk[1]} {tk[2]}", errors="coerce")
+        for x in tk:
+            m = re.fullmatch(r"(WD|PO|EXT|BO|SW|PDI)\s+(\d+)", x)
+            if m:
+                logger[m.group(1)] = int(m.group(2))
+            m = re.fullmatch(r"Bat Type\s+(\S+)", x)
+            if m:
+                logger["bateria_tipo"] = m.group(1)
+
     # Hora del logger al descargar (encabezado "Current Time" / "Logger Time"): límite superior
     limite = pd.Timestamp.now() + pd.Timedelta(days=1)
     for l in lineas[:idx]:
@@ -157,6 +181,7 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
         if tk and tk[0] in ETIQUETAS_INFO:
             info[tk[0]] = [tk[p] if p < len(tk) else "" for p in pos]
     col_bat = next((c for c in df.columns if re.search(r"batt", c, re.I)), None)
+    col_rec = next((c for c in df.columns if c.strip().upper() == "RECORD"), None)
 
     def matriz(mapa):
         cols = []
@@ -186,6 +211,8 @@ def leer_dt2485(raw: bytes, dayfirst: bool) -> dict:
         "filas_sin_fecha": int((~validas).sum()),
         "filas_reloj_malo": int(reloj_malo.sum()),
         "info_sensores": pd.DataFrame(info, index=nodos) if info else None,
+        "logger": logger,
+        "record": (pd.to_numeric(df[col_rec], errors="coerce").to_numpy(float) if col_rec else None),
         "bateria": (pd.to_numeric(df[col_bat], errors="coerce").to_numpy(float)
                     if col_bat else None),
     }
@@ -418,6 +445,12 @@ def procesar(cj, idx_base, idx_act, z_bias=None):
         dB_all, biasB_all = corregir_bias(dB_all, tops, z_bias)
         dA, _ = corregir_bias(dA, tops, z_bias)
         dB, _ = corregir_bias(dB, tops, z_bias)
+    # Tramos sin dato en la base o en la actual (sensor muerto): se toman como 0 en TODA la serie,
+    # igual que en el perfil, para que la serie de tiempo y la velocidad sean coherentes con él.
+    muertos = np.isnan(dA) | np.isnan(dB)
+    dA_all = dA_all.copy(); dB_all = dB_all.copy()
+    dA_all[:, muertos] = 0.0
+    dB_all[:, muertos] = 0.0
     t = cj["tiempos"]
     return {
         "dA": dA, "dB": dB,
@@ -558,9 +591,20 @@ def interpretar(cj, r, vA, vB, cfg, az, es_sonda):
     # --- 4. ¿Qué tan rápido y se está acelerando? ---
     nivel_vel = "sin dato"
     vR_todos = np.hypot(vA, vB) if vA is not None else None
+    if vR_todos is not None:
+        vR_todos = vR_todos.copy()
+        vR_todos[-1] = np.nan          # el fondo es la base fija: siempre 0
     if vR_todos is not None and not np.isfinite(vR_todos[k]) and np.isfinite(vR_todos).any():
         # El punto de máximo desplazamiento no tiene datos recientes completos: usar el de mayor velocidad
         k = int(np.nanargmax(vR_todos))
+    # Días con datos válidos dentro de la ventana: con muy pocos, la pendiente no es confiable
+    t_rel = np.asarray((tiempos - t_fin) / pd.Timedelta(days=1), dtype=float)
+    en_v = (t_rel <= 1e-9) & (t_rel >= -cfg["ventana"]) & np.isfinite(r["cumA_all"][:, k])
+    cobertura = (t_rel[en_v].max() - t_rel[en_v].min()) if en_v.sum() >= 2 else 0.0
+    if vR_todos is not None and np.isfinite(vR_todos[k]) and cobertura < 0.5 * cfg["ventana"]:
+        hallazgos.append(f"**No se puede estimar la velocidad reciente:** en los últimos {cfg['ventana']} "
+                         f"días solo hay {cobertura:.0f} días con datos válidos.")
+        vR_todos = None
     if vR_todos is not None and np.isfinite(vR_todos[k]):
         v_act = float(vR_todos[k])
         vA0, _ = velocidad(tiempos, r["cumA_all"], t_fin - pd.Timedelta(days=cfg["ventana"]),
@@ -606,7 +650,21 @@ def interpretar(cj, r, vA, vB, cfg, az, es_sonda):
                 recom.append("Comparar siempre lecturas de la misma época del año (o promedios largos) "
                              "para separar el efecto térmico de una tendencia real.")
 
-    # --- 6. Confiabilidad de los datos ---
+    # --- 6. Cambios bruscos entre la base y la lectura actual ---
+    ev_medio = [ev for ev in cj.get("eventos", [])
+                if ev["hasta"] > r["t_base"] and ev["desde"] < r["t_act"]]
+    for ev in ev_medio:
+        hallazgos.insert(0, "**⚡ Entre la base y la lectura actual hay un cambio brusco simultáneo** "
+                            + _texto_evento(ev, cj["etiquetas"], float(np.median(L))) + ". Un cambio así "
+                            "casi siempre es una intervención en el equipo (cadena levantada, movida o "
+                            "reconectada); el desplazamiento calculado **no debe tomarse como movimiento "
+                            "del terreno** hasta confirmarlo en campo.")
+    if ev_medio:
+        recom.insert(0, "Revisar la bitácora: ¿hubo mantenimiento, cambio de batería o manipulación de la "
+                        f"cadena el {_fmt(ev_medio[-1]['hasta'])[:10]}? Si fue así, elegir una lectura BASE "
+                        "posterior a ese cambio. Si nadie intervino, inspeccionar el pozo de inmediato.")
+
+    # --- 7. Confiabilidad de los datos ---
     if r["faltantes"].any():
         falt = [cj["etiquetas"][i] for i in np.where(r["faltantes"])[0]]
         hallazgos.append(f"**Datos incompletos:** sin lectura en {', '.join(falt)}. El acumulado por "
@@ -644,8 +702,13 @@ def interpretar(cj, r, vA, vB, cfg, az, es_sonda):
                      "las conclusiones de tendencia son preliminares.")
 
     # --- Nivel general ---
-    if nivel_vel == "rojo" or any("acelerando" in h for h in hallazgos):
+    ev_vel = any(ev["hasta"] >= t_fin - pd.Timedelta(days=2 * cfg["ventana"])
+                 for ev in cj.get("eventos", []))
+    alarma = nivel_vel == "rojo" or any("acelerando" in h for h in hallazgos)
+    if alarma and not ev_vel:
         nivel, titular = "rojo", "Atención: movimiento activo"
+    elif ev_medio or (alarma and ev_vel):
+        nivel, titular = "amarillo", "Cambio brusco en los datos: verificar antes de interpretar"
     elif significativo and (nivel_vel == "amarillo" or patron == "concentrado"):
         nivel, titular = "amarillo", "Movimiento medible: requiere seguimiento"
     elif significativo:
@@ -965,6 +1028,8 @@ def cargar_ipi(cfg):
         "tops": tops, "L": L, "bottoms": tops + L,
         "etiquetas": list(geo["Nodo"]),
         "uniaxial": d["uniaxial"], "qc": qc,
+        "eventos": [dict(ev, nodos=[orden.index(i) for i in ev["nodos"]])
+                    for ev in detectar_saltos(d["tiempos"], d["A"], d["B"])[0]],
     }
 
 
@@ -1091,6 +1156,12 @@ def vista_individual(cj, az, cfg, key, es_sonda):
               delta_color="off")
     if dias <= 0:
         st.warning("⚠️ La lectura ACTUAL debe ser posterior a la BASE.")
+    for ev in cj.get("eventos", []):
+        if ev["hasta"] > r["t_base"] and ev["desde"] < r["t_act"]:
+            st.error("⚡ Entre la base y la lectura actual hay un **cambio brusco simultáneo** "
+                     + _texto_evento(ev, cj["etiquetas"], float(np.median(cj["L"])))
+                     + ". Probablemente una intervención en el equipo: elige una base posterior "
+                       "o confírmalo en campo antes de interpretar el desplazamiento.")
     if r["faltantes"].any():
         falt = [cj["etiquetas"][i] for i in np.where(r["faltantes"])[0]]
         st.warning("⚠️ Tramos sin dato en la base o en la actual (se tomaron como 0 mm en el "
@@ -1201,11 +1272,14 @@ def vista_individual(cj, az, cfg, key, es_sonda):
     # ---------- 5. Velocidad ----------
     with tabs[4]:
         vR = np.hypot(vA, vB) if vA is not None else None
-        if vR is None or not np.isfinite(vR).any():
+        vR_sel = vR.copy() if vR is not None else None
+        if vR_sel is not None:
+            vR_sel[-1] = np.nan
+        if vR_sel is None or not np.isfinite(vR_sel).any():
             st.info(f"Se necesitan al menos 2 lecturas válidas en los {cfg['ventana']} días previos "
                     "a la lectura actual. Amplía la ventana de velocidad en la barra lateral.")
         else:
-            kv = int(np.nanargmax(vR))
+            kv = int(np.nanargmax(vR_sel))
             k1, k2, k3 = st.columns(3)
             k1.metric("Lecturas en la ventana", f"{nv}", f"{cfg['ventana']} días", delta_color="off")
             k2.metric("Velocidad resultante máx.", f"{vR[kv]:.3f} mm/mes",
@@ -1447,6 +1521,63 @@ son solo de referencia.
 """
 
 
+def detectar_saltos(tiempos, A, B, umbral=0.002, ventana_h=12):
+    """Busca cambios bruscos de lectura entre dos lecturas válidas consecutivas de cada sensor.
+    Si varios sensores cambian de golpe en la misma ventana de tiempo, se registra un EVENTO:
+    típicamente una intervención en el equipo (mover, levantar o reconectar la cadena) y no
+    un movimiento del terreno. umbral en sin θ (0.002 ≈ 4 mm en un tramo de 2 m)."""
+    N = A.shape[1]
+    saltos = []
+    falla = np.zeros_like(A, dtype=bool)
+    for cod in CODIGOS_FALLA:
+        falla |= np.isclose(np.abs(A), cod, atol=5e-7) | np.isclose(np.abs(B), cod, atol=5e-7)
+    falla |= ~np.isfinite(A) | ~np.isfinite(B) | (np.abs(A) > 0.5) | (np.abs(B) > 0.5)
+    por_nodo = np.zeros(N, int)
+    for i in range(N):
+        ok = ~falla[:, i]
+        if ok.sum() < 3:
+            continue
+        ti = tiempos[ok]
+        dA, dB = np.diff(A[ok, i]), np.diff(B[ok, i])
+        mag = np.hypot(dA, dB)
+        ruido = np.median(mag) * 1.4826
+        lim = max(umbral, 15 * ruido)
+        idx = np.where(mag > lim)[0]
+        # descartar picos aislados: el cambio debe mantenerse (la lectura siguiente no regresa)
+        idx = [j for j in idx if j + 1 >= len(mag) or
+               np.hypot(A[ok, i][j + 2] - A[ok, i][j], B[ok, i][j + 2] - B[ok, i][j]) > lim / 2]
+        por_nodo[i] = len(idx)
+        for j in idx:
+            saltos.append({"nodo": i, "antes": ti[j], "despues": ti[j + 1], "dsin": float(mag[j])})
+    eventos = []
+    if saltos:
+        saltos.sort(key=lambda x: x["despues"])
+        grupo = [saltos[0]]
+        for sl in saltos[1:] + [None]:
+            if sl is not None and sl["despues"] - grupo[0]["despues"] <= pd.Timedelta(hours=ventana_h):
+                grupo.append(sl)
+                continue
+            nodos_g = sorted({g["nodo"] for g in grupo})
+            if len(nodos_g) >= max(3, int(np.ceil(0.25 * N))):
+                eventos.append({
+                    "desde": min(g["antes"] for g in grupo),
+                    "hasta": max(g["despues"] for g in grupo),
+                    "nodos": nodos_g,
+                    "max_dsin": max(g["dsin"] for g in grupo),
+                })
+            grupo = [sl] if sl is not None else []
+    return eventos, por_nodo
+
+
+def _texto_evento(ev, etiquetas, L=2.0):
+    hueco = (ev["hasta"] - ev["desde"]) > pd.Timedelta(days=2)
+    cuando = (f"entre {_fmt(ev['desde'])} y {_fmt(ev['hasta'])}"
+              + (" (periodo sin registros)" if hueco else ""))
+    return (f"{cuando}: cambio brusco simultáneo en {len(ev['nodos'])} sensores "
+            f"({', '.join(etiquetas[i] for i in ev['nodos'][:6])}{'…' if len(ev['nodos']) > 6 else ''}); "
+            f"salto máximo ≈ {ev['max_dsin'] * L * 1000:.0f} mm en un tramo de {L:.1f} m")
+
+
 # =========================================================
 # DIAGNÓSTICO DE SENSORES (ESTADO DE CADA NODO DEL DT2485)
 # =========================================================
@@ -1464,6 +1595,7 @@ def diagnosticar(d, dias_recientes=7):
     rec30 = t >= fin - pd.Timedelta(days=30)
     otros_fallan = falla.mean(axis=1)
 
+    eventos, saltos_nodo = detectar_saltos(t, A, B)
     filas, ruidos = [], []
     for i in range(N):
         f = falla[:, i]
@@ -1534,6 +1666,7 @@ def diagnosticar(d, dias_recientes=7):
             "Última lectura válida": _fmt(ult_ok) if pd.notna(ult_ok) else "Nunca",
             "% fallas propias": round(propias, 0),
             "Picos": picos,
+            "Saltos": int(saltos_nodo[i]),
             "Ruido relativo": round(ruido_rel, 2) if np.isfinite(ruido_rel) else None,
             "Máx. lecturas congeladas": congelado,
             "Temp. mín (°C)": round(tmin, 1) if np.isfinite(tmin) else None,
@@ -1548,8 +1681,244 @@ def diagnosticar(d, dias_recientes=7):
         "con_falla": int((cnt > 0).sum()), "todos_fallan": todos,
         "todos_fallan_rec": int((cnt[rec] == N).sum()), "lecturas_rec": int(rec.sum()),
         "falla": falla,
+        "eventos": eventos,
     }
     return tabla, resumen
+
+
+def posibles_causas(d, tabla, res):
+    """Cruza los síntomas del archivo y propone las causas más probables de la falla del equipo.
+    Devuelve una lista de causas: nivel (Alta/Media/Baja), evidencia y qué revisar en campo."""
+    t, f = d["tiempos"], res["falla"]
+    N = f.shape[1]
+    fin = t[-1]
+    lg = d.get("logger") or {}
+    bat = pd.Series(d["bateria"], index=t) if d.get("bateria") is not None else None
+    etq = [f"Nodo {n}" for n in d["nodos"]]
+    serie = list(tabla["Serie"])
+    causas = []
+
+    def agregar(clave, causa, nivel, evidencia, revisar):
+        causas.append({"clave": clave, "causa": causa, "nivel": nivel,
+                       "evidencia": evidencia, "revisar": revisar})
+
+    # Última lectura válida de cada sensor y sensores muertos (sin dato en las últimas 48 h)
+    ult = [t[~f[:, i]].max() if (~f[:, i]).any() else pd.NaT for i in range(N)]
+    # Muerto: sin lectura válida en 48 h, o en rojo con fallas propias (no compartidas con la cadena)
+    rojo = tabla["Estado"].str.startswith("🔴").to_numpy()
+    propias = tabla["% fallas propias"].to_numpy(float)
+    muerto = np.array([pd.isna(u) or (fin - u) >= pd.Timedelta(hours=48) for u in ult]) \
+        | (rojo & (propias >= 40))
+
+    # Huecos sin registros (el datalogger no grabó)
+    paso = pd.Series(t).diff()
+    intervalo = paso.median()
+    rec_n = d.get("record")
+    huecos = []
+    for i in np.where(paso > max(intervalo * 6, pd.Timedelta(days=1)))[0]:
+        if rec_n is not None and np.isfinite(rec_n[i]) and np.isfinite(rec_n[i - 1]) \
+                and rec_n[i] - rec_n[i - 1] > 1:
+            continue    # faltan registros descartados (p. ej. reloj erróneo): el logger sí grabó
+        huecos.append((t[i - 1], t[i]))
+
+    # ---------- 1. Batería / alimentación ----------
+    if bat is not None and bat.notna().any():
+        ev = []
+        b_ult, b_min = bat.dropna().iloc[-1], bat.min()
+        if b_min < 3.0:
+            ev.append(f"La batería llegó a {b_min:.2f} V (mínimo registrado).")
+        for a, b in huecos:
+            antes = bat.loc[:a].dropna().tail(24)
+            despues = bat.loc[b:].dropna().head(24)
+            if len(antes) and antes.min() < 3.35:
+                ev.append(f"Antes de dejar de grabar ({_fmt(a)}) la batería estaba en {antes.min():.2f} V.")
+            if len(despues) and despues.min() <= 2.5:
+                ev.append(f"Al reanudar ({_fmt(b)}) la batería marcaba {despues.min():.2f} V: estaba agotada.")
+        mens = bat.resample("ME").min().dropna()
+        if len(mens) >= 3 and mens.iloc[0] - mens.min() > 0.25:
+            ev.append(f"El voltaje mínimo mensual bajó de {mens.iloc[0]:.2f} a {mens.min():.2f} V.")
+        if b_ult < 3.3:
+            ev.append(f"Voltaje actual bajo: {b_ult:.2f} V.")
+        if ev:
+            if lg.get("intervalo_min") and lg["intervalo_min"] <= 10:
+                ev.append(f"El intervalo de lectura es de {lg['intervalo_min']:.0f} min: leer tan seguido "
+                          "gasta la batería mucho más rápido que una lectura por hora.")
+            subidas = []
+            b_d = bat.resample("D").min().dropna()
+            for fecha, salto in b_d.diff().items():
+                if salto >= 0.3:
+                    subidas.append(fecha)
+            if subidas:
+                ev.append("La batería subió de golpe el " + ", ".join(f"{x:%Y-%m-%d}" for x in subidas)
+                          + " (probable cambio de batería).")
+            nivel = "Alta" if (b_min < 3.0 or b_ult < 3.3 or len(ev) >= 3) else "Media"
+            agregar("bateria", "Batería agotada o alimentación insuficiente", nivel, ev, [
+                "Medir el voltaje de la batería con carga (no solo en vacío).",
+                f"Reemplazar la batería ({lg.get('bateria_tipo', 'del tipo indicado por RST')}) si está "
+                "por debajo de lo especificado o tiene más de un año de uso.",
+                "Evaluar ampliar el intervalo de lectura (p. ej. a 1 h) para alargar la vida de la batería.",
+                "Revisar terminales y conector de la batería (sulfatación, tornillos flojos)."])
+
+    # ---------- 2. El datalogger dejó de grabar ----------
+    largos = [(a, b) for a, b in huecos if b - a >= pd.Timedelta(days=1)]
+    if largos:
+        ev = [f"Sin registros del {_fmt(a)} al {_fmt(b)} ({(b - a).days} días)." for a, b in largos]
+        bat_culpa = any(c["clave"] == "bateria" for c in causas)
+        agregar("logger_detenido", "El datalogger dejó de registrar", "Alta" if not bat_culpa else "Media",
+                ev + (["Coincide con batería baja: la causa más probable es la batería (ver arriba)."]
+                      if bat_culpa else ["No hay evidencia de batería baja: revisar el datalogger."]), [
+                "Revisar que el datalogger esté en modo LOGGING después de cada visita.",
+                "Verificar la memoria disponible y descargar/limpiar si está llena.",
+                "Si se detiene sin batería baja, revisar firmware y estado del equipo con RST."])
+
+    # ---------- 3. Reinicios del datalogger ----------
+    wd, bo, po = lg.get("WD", 0), lg.get("BO", 0), lg.get("PO", 0)
+    if wd + bo >= 10:
+        agregar("reinicios", "Reinicios frecuentes del datalogger", "Media", [
+            f"El encabezado registra WD = {wd}, BO = {bo}, PO = {po} (contadores de reinicio del equipo; "
+            "BO suele indicar reinicios por voltaje bajo y WD reinicios por bloqueo)."], [
+            "Revisar la batería y sus conexiones: los reinicios por voltaje bajo son la causa más común.",
+            "Revisar humedad o condensación dentro del gabinete del datalogger.",
+            "Consultar con RST el significado exacto de los contadores WD/BO para este firmware."])
+
+    # ---------- 4. Reloj ----------
+    if d.get("filas_reloj_malo"):
+        agregar("reloj", "Falla del reloj del datalogger", "Media", [
+            f"{d['filas_reloj_malo']} lecturas con fecha posterior a la descarga (salto del reloj)."], [
+            "Sincronizar la hora del DT2485 con la computadora en cada descarga.",
+            "Si el salto se repite, reportarlo a RST (posible falla del reloj interno)."])
+
+    # ---------- 5. Intervención / movimiento de la cadena ----------
+    for ev_s in res.get("eventos", []):
+        nodos_perdidos = [etq[i] for i in range(N) if pd.notna(ult[i])
+                          and abs(ult[i] - ev_s["desde"]) <= pd.Timedelta(hours=12)]
+        evid = [_texto_evento(ev_s, etq) + "."]
+        if nodos_perdidos:
+            evid.append("En ese mismo momento dejaron de responder: " + ", ".join(nodos_perdidos) +
+                        ". Probablemente se dañaron o desconectaron durante la maniobra.")
+        if bat is not None:
+            b0 = bat.loc[:ev_s["desde"]].dropna().tail(1)
+            b1 = bat.loc[ev_s["hasta"]:].dropna().head(1)
+            if len(b0) and len(b1) and abs(b1.iloc[0] - b0.iloc[0]) >= 0.05:
+                evid.append(f"La batería pasó de {b0.iloc[0]:.2f} a {b1.iloc[0]:.2f} V en ese momento "
+                            "(alguien intervino el equipo).")
+        agregar("intervencion", f"Intervención o movimiento de la cadena ({_fmt(ev_s['hasta'])[:10]})",
+                "Alta", evid, [
+                    "Revisar la bitácora: mantenimiento, cambio de batería o manipulación de la cadena.",
+                    "Verificar que la cadena esté bien colgada (colgador de cuello) y a la profundidad original.",
+                    "Revisar los conectores de los sensores que dejaron de responder en ese momento.",
+                    "Tomar como lectura BASE una posterior a ese cambio."])
+
+    # ---------- 6. Pérdida de comunicación con toda la cadena ----------
+    rec30 = t >= fin - pd.Timedelta(days=30)
+    todos = f.all(axis=1)
+    frac_todos = todos[rec30].mean() * 100
+    ahora_todos = todos[t >= fin - pd.Timedelta(hours=48)].mean() * 100 if len(t) else 0
+    bat_ok = bat is None or bat.dropna().iloc[-1] >= 3.3
+    if frac_todos >= 10:
+        ev = [f"En el {frac_todos:.0f} % de las lecturas de los últimos 30 días no respondió ningún sensor."]
+        if ahora_todos >= 90:
+            ev.append("Actualmente (últimas 48 h del archivo) no responde ningún sensor.")
+        if bat_ok and bat is not None:
+            ev.append(f"La batería está en {bat.dropna().iloc[-1]:.2f} V, así que no parece ser alimentación.")
+        if bat is not None and todos.any() and (~f.any(axis=1)).any():
+            v_falla, v_ok = bat[todos].mean(), bat[~f.any(axis=1)].mean()
+            if v_ok - v_falla >= 0.05:
+                ev.append(f"Cuando fallan todos, la batería está más baja ({v_falla:.2f} V vs {v_ok:.2f} V).")
+        agregar("bus", "Falla de comunicación de toda la cadena (cable principal, conector o datalogger)",
+                "Alta" if (frac_todos >= 50 or ahora_todos >= 90) else "Media", ev, [
+                    "Revisar el conector entre el cable de señal y el datalogger (humedad, pines doblados, corrosión).",
+                    "Revisar el cable de señal en el brocal: cortes, aplastamiento, roedores.",
+                    "Desconectar sensor por sensor desde el DT Host para ver si uno dañado bloquea la comunicación de los demás.",
+                    "Si con la cadena desconectada el datalogger sigue fallando, revisar el puerto del DT2485."])
+
+    # ---------- 7. Patrón de sensores muertos ----------
+    idx_m = np.where(muerto)[0]
+    if 0 < len(idx_m) < N:
+        vivos = np.where(~muerto)[0]
+        if idx_m.min() > vivos.max():
+            j = idx_m.min()
+            agregar("corte", f"Cable o conector dañado entre {etq[j - 1]} y {etq[j]}", "Alta", [
+                f"Dejaron de responder {etq[j]} a {etq[-1]} (todos los que están debajo), "
+                f"mientras que de {etq[0]} a {etq[j - 1]} sí responden.",
+                "En una cadena conectada en serie, un corte deja sin comunicación a todo lo que está "
+                "después del punto dañado."], [
+                f"Revisar el conector y el cable entre {etq[j - 1]} y {etq[j]}.",
+                "Si la cadena se manipuló, verificar que el conector no se haya zafado."])
+        else:
+            # Agrupar los sensores muertos por fecha en que se perdieron
+            grupos = {}
+            for i in idx_m:
+                clave = ult[i].floor("D") if pd.notna(ult[i]) else pd.NaT
+                grupos.setdefault(clave, []).append(i)
+            ev = []
+            for fecha, ii in sorted(grupos.items(), key=lambda x: (pd.isna(x[0]), x[0])):
+                ev.append(f"{', '.join(etq[i] + ' (' + str(serie[i]) + ')' for i in ii)}: "
+                          f"última lectura válida {'nunca' if pd.isna(fecha) else _fmt(ult[ii[0]])}.")
+            sup = [i for i in idx_m if i < N // 2]
+            ev.append("Hay sensores que siguen respondiendo debajo de los que fallan, así que no es un "
+                      "corte del cable: el problema está en esos sensores o en sus conectores.")
+            if len(idx_m) >= 2 and len(sup) >= len(idx_m) * 0.6:
+                ev.append("La mayoría de los sensores dañados está en la mitad superior del pozo: revisar si "
+                          "entra agua o humedad por la parte superior (brocal, tapa, cable).")
+            agregar("sensores", "Sensores dañados o con conector defectuoso", "Alta", ev, [
+                "Revisar con el DT Host la respuesta individual de cada sensor señalado.",
+                "Inspeccionar los conectores de esos sensores (humedad, corrosión, pines).",
+                "Revisar el sellado del brocal y la tapa del pozo (entrada de agua).",
+                "Solicitar a RST la revisión o reemplazo de los sensores que no respondan."])
+
+    # ---------- 8. Sensores individuales con comportamiento anómalo ----------
+    for i, fila in tabla.reset_index(drop=True).iterrows():
+        if muerto[i]:
+            continue
+        ev = []
+        if fila["Picos"] >= 5:
+            ev.append(f"{fila['Picos']} lecturas erráticas (valores que se salen del rango normal y regresan).")
+        if fila["% fallas propias"] >= 40 and fila["% falla 30 días"] >= 20:
+            ev.append(f"{fila['% falla 30 días']:.0f} % de fallas en 30 días, la mayoría cuando los demás "
+                      "sensores sí responden.")
+        rr = fila["Ruido relativo"]
+        if rr is not None and pd.notna(rr) and rr >= 3:
+            ev.append(f"Ruido {rr:.1f} veces mayor que el típico de la cadena.")
+        if fila["Máx. lecturas congeladas"] >= 48:
+            ev.append("Repite exactamente la misma lectura muchas veces seguidas (lectura congelada).")
+        if ev:
+            tmax = fila["Temp. máx (°C)"]
+            if tmax is not None and pd.notna(tmax) and tmax >= 38:
+                ev.append(f"Su temperatura llega a {tmax:.1f} °C: puede estar expuesto al calor en el brocal, "
+                          "lo que también aumenta el ruido.")
+            agregar(f"sensor_{fila['Nodo']}",
+                    f"Nodo {fila['Nodo']} (serie {fila['Serie']}) con funcionamiento irregular", "Media", ev, [
+                        f"Probar el Nodo {fila['Nodo']} individualmente con el DT Host.",
+                        "Revisar su conector y el cable en ambos extremos.",
+                        "Si las lecturas erráticas continúan, solicitar su revisión a RST."])
+
+    # ---------- 9. Deterioro progresivo ----------
+    mensual = pd.Series(f.mean(axis=1), index=t).resample("ME").mean().dropna()
+    if len(mensual) >= 4:
+        inicio, final = mensual.iloc[:max(2, len(mensual) // 3)].mean(), mensual.iloc[-2:].mean()
+        if final >= 0.10 and final >= 3 * max(inicio, 0.01) and not any(
+                c["clave"] in ("bus",) and c["nivel"] == "Alta" for c in causas):
+            agregar("deterioro", "Deterioro progresivo de las conexiones", "Media", [
+                f"Las fallas pasaron de {inicio * 100:.0f} % al inicio del registro a "
+                f"{final * 100:.0f} % en los últimos meses.",
+                "Un aumento gradual suele deberse a humedad o corrosión en conectores."], [
+                "Revisar y limpiar conectores; aplicar protección contra humedad según RST.",
+                "Revisar el gabinete del datalogger (sellos, desecante)."])
+
+    # ---------- 10. Fallas a ciertas horas ----------
+    por_hora = pd.Series(f.mean(axis=1), index=t).groupby(t.hour).mean()
+    if por_hora.max() >= 0.10 and por_hora.max() >= 2 * max(por_hora.min(), 0.01):
+        peores = por_hora.sort_values().index[-3:].tolist()
+        agregar("hora", "Fallas relacionadas con la hora del día", "Media", [
+            f"Las fallas se concentran alrededor de las {', '.join(f'{h}:00' for h in sorted(peores))} h "
+            f"({por_hora.max() * 100:.0f} % contra {por_hora.min() * 100:.0f} % en las mejores horas)."], [
+            "Revisar condensación en conectores y gabinete (amanecer) o calentamiento (mediodía).",
+            "Si el equipo tiene panel solar o radio, revisar su efecto en la alimentación."])
+
+    orden = {"Alta": 0, "Media": 1, "Baja": 2}
+    causas.sort(key=lambda c: orden[c["nivel"]])
+    return causas
 
 
 def vista_diagnostico(d, cfg):
@@ -1568,6 +1937,34 @@ def vista_diagnostico(d, cfg):
     c2.metric("🟡 Revisar", len(amarillos))
     c3.metric("🟢 OK", N - len(rojos) - len(amarillos))
 
+    # --- Posibles causas ---
+    causas = posibles_causas(d, tabla, res)
+    st.markdown("#### 🔧 Posibles causas de la falla")
+    if not causas:
+        st.success("No se detectan síntomas de falla en el equipo durante el periodo del archivo.")
+    else:
+        st.caption("Ordenadas de más a menos probable según los síntomas del archivo. Es un apoyo para "
+                   "orientar la revisión en campo; la confirmación se hace con el equipo en sitio.")
+        for c in causas:
+            icono = {"Alta": "🔴", "Media": "🟡", "Baja": "⚪"}[c["nivel"]]
+            with st.expander(f"{icono} Probabilidad {c['nivel'].lower()}: {c['causa']}",
+                             expanded=c["nivel"] == "Alta"):
+                st.markdown("**Evidencia en los datos:**\n" + "\n".join(f"- {e}" for e in c["evidencia"]))
+                st.markdown("**Qué revisar en campo:**\n" + "\n".join(f"- [ ] {x}" for x in c["revisar"]))
+        lista = []
+        for c in causas:
+            for x in c["revisar"]:
+                if x not in lista:
+                    lista.append(x)
+        texto = (f"LISTA DE REVISIÓN EN CAMPO — {cfg['pozo']} — datalogger "
+                 f"{(d.get('logger') or {}).get('serie', '')}\nArchivo hasta {_fmt(res['fin'])}\n\n"
+                 + "\n".join(f"[ ] {x}" for x in lista)
+                 + "\n\nPOSIBLES CAUSAS:\n"
+                 + "\n".join(f"- ({c['nivel']}) {c['causa']}: " + " ".join(c["evidencia"]) for c in causas))
+        st.download_button("⬇️ Lista de revisión en campo (.txt)", texto.encode("utf-8"),
+                           file_name=f"revision_campo_{cfg['pozo']}_{res['fin']:%Y%m%d}.txt",
+                           mime="text/plain")
+
     # --- Conclusión en palabras ---
     st.markdown("#### ¿Qué está pasando?")
     if len(rojos):
@@ -1583,6 +1980,13 @@ def vista_diagnostico(d, cfg):
         st.warning(f"En el {frac_todos:.0f} % de las lecturas recientes **fallaron los {N} sensores al "
                    "mismo tiempo**. Cuando todos fallan juntos, la causa suele ser común (alimentación, "
                    "datalogger, cable principal o conector en el brocal), no los sensores.")
+    if res["eventos"]:
+        etq = [f"N{n}" for n in d["nodos"]]
+        st.error("⚡ **Cambios bruscos simultáneos** (varios sensores cambian de golpe al mismo tiempo). "
+                 "Casi siempre indican una **intervención en el equipo** (levantar, mover o reconectar la "
+                 "cadena) y no movimiento del terreno; si nadie intervino, verificar en campo de inmediato:\n\n"
+                 + "\n".join(f"- {_texto_evento(ev, etq)}" for ev in res["eventos"])
+                 + "\n\nPara calcular desplazamientos, usa una lectura BASE posterior al último cambio brusco.")
     if d.get("filas_reloj_malo"):
         st.warning(f"🕒 El reloj del datalogger registró {d['filas_reloj_malo']} lecturas con fecha "
                    "imposible (posterior a la descarga). Revisar y sincronizar la hora del DT2485.")
@@ -1648,6 +2052,9 @@ def vista_diagnostico(d, cfg):
   fuera de −10 a 60 °C.
 - **Fallas propias vs. causa común:** si el sensor falla mientras los demás sí responden, el problema
   está en ese sensor o su conexión; si falla junto con todos, apunta a alimentación, datalogger o cable.
+- **Cambio brusco simultáneo:** 3 o más sensores (o la cuarta parte de la cadena) cambian su lectura de
+  golpe en menos de 12 h y no regresan. Suele ser una intervención en el equipo; compara con la
+  bitácora de campo.
 - Un sensor cerca de la superficie puede tener más ruido por los cambios de temperatura del día;
   compáralo con su temperatura antes de darlo por dañado.
 """)
